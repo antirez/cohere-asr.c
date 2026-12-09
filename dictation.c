@@ -93,12 +93,14 @@ static int stop_requested(int fd) {
 }
 
 struct capture {
+    struct desktop *desktop;
     struct pw_thread_loop *loop;
     struct pw_stream *stream;
     struct spa_source *stop_event, *toggle_event;
     float *pcm;
     size_t capacity, head, used;
     bool running, done, failed;
+    bool output_failed; /* accessed by the decoder thread only */
 };
 
 /* Stream callbacks run with the thread loop lock held. */
@@ -257,19 +259,23 @@ static size_t read_capture(float *pcm, size_t capacity, void *userdata) {
 }
 
 static void emit(const char *text, void *userdata) {
-    if (ferror(stdout)) return;
-    if (fputs(text, stdout) == EOF || fflush(stdout) == EOF) {
-        struct capture *c = userdata;
+    struct capture *c = userdata;
+    if (c->output_failed) return;
+    if (c->desktop) {
+        if (desktop_type(c->desktop, text)) return;
+    } else {
+        if (fputs(text, stdout) != EOF && fflush(stdout) == 0) return;
         perror("Cannot write transcript");
-        pw_thread_loop_lock(c->loop);
-        finish_capture(c, true);
-        pw_thread_loop_unlock(c->loop);
     }
+    c->output_failed = true;
+    pw_thread_loop_lock(c->loop);
+    finish_capture(c, true);
+    pw_thread_loop_unlock(c->loop);
 }
 
 static bool dictate(cohere_ctx *model, cohere_options options, struct desktop *desktop,
                     int toggle_fd, bool stream) {
-    struct capture c = {0};
+    struct capture c = {.desktop = desktop};
     bool ok = false;
     pw_init(NULL, NULL);
     if (!open_capture(&c, toggle_fd)) goto done;
@@ -283,13 +289,12 @@ static bool dictate(cohere_ctx *model, cohere_options options, struct desktop *d
 
     fputs(toggle_fd >= 0 ? "Recording. Run the toggle command again or press Ctrl+C to finish.\n"
                          : "Recording. Press Ctrl+C to finish.\n", stderr);
-    options.emit = stream && !desktop ? emit : NULL;
+    options.emit = stream ? emit : NULL;
     options.userdata = &c;
-    char *text = desktop && stream
-                     ? cohere_stream_segments(model, read_capture, &c, &options, desktop_type, desktop)
-                     : cohere_transcribe_stream(model, read_capture, &c, &options, NULL);
-    ok = text && (desktop || !ferror(stdout));
-    if (ok && desktop && !stream) ok = desktop_type(text, desktop);
+    char *text = stream ? cohere_transcribe_microphone_stream(model, read_capture, &c, &options)
+                        : cohere_transcribe_stream(model, read_capture, &c, &options, NULL);
+    ok = text && !c.output_failed;
+    if (ok && desktop && !stream) ok = desktop_type(desktop, text);
     if (ok && !desktop && (puts(stream ? "" : text) == EOF || fflush(stdout) == EOF)) {
         perror("Cannot write transcript");
         ok = false;
@@ -305,9 +310,9 @@ static void usage(FILE *f) {
     fputs("Usage: cohere_asr_dictation -d MODEL [options]\n"
           "Record the default PipeWire microphone. Press Ctrl+C to finish.\n"
           "  -d, --model-dir DIR     model directory\n"
-          "  --stream                output text while recording (3-second chunks by default)\n"
+          "  --stream                output text at speech pauses or the segment limit (default 3s)\n"
           "  --type                  type into the focused Wayland window (default: stdout)\n"
-          "  --toggle                run again to stop the active toggle session\n"
+          "  --toggle                first call starts recording, next --toggle call stops it\n"
           "  --language NAME         language name or code (default auto)\n"
           "  --list-languages        print language choices\n"
           "  --transcript-mode MODE  verbatim (default) or clean\n"

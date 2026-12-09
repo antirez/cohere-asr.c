@@ -292,9 +292,38 @@ static int quiet_cut(const float *samples, int end, int window) {
     }
     return best;
 }
+typedef struct {
+    size_t scanned;
+    int voiced, quiet;
+    double peak_power;
+} pause_search;
+
+/* Inspect each 10 ms frame once. After 120 ms of voiced frames, look for
+ * 300 ms below both -40 dBFS and 20 dB under the peak frame power.
+ * The ordinary segment limit and EOF still deliver quiet or continuous speech. */
+static int microphone_pause(pause_search *p, const float *pcm, size_t n) {
+    const int frame = RATE / 100;
+    while (p->scanned + frame <= n) {
+        double power = 0;
+        for (int i = 0; i < frame; i++) {
+            double v = pcm[p->scanned + i];
+            power += v * v;
+        }
+        power /= frame;
+        p->scanned += frame;
+        p->peak_power = fmax(p->peak_power, power);
+        if (power >= fmax(1e-5, p->peak_power * .02)) p->voiced++;
+        if (p->voiced >= 12 && power < fmin(1e-4, p->peak_power * .01))
+            p->quiet++;
+        else
+            p->quiet = 0;
+        if (p->quiet >= 30 && p->scanned >= RATE / 2) return (int)p->scanned;
+    }
+    return 0;
+}
+
 static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader, void *reader_data,
-                 const cohere_options *opts, cohere_stats *stats,
-                 int (*segment)(const char *, void *), void *segment_data) {
+                 const cohere_options *opts, cohere_stats *stats, int detect_pauses) {
     cohere_options defaults = {0};
     if (!opts) opts = &defaults;
     int lang = cohere_language_id(opts->language);
@@ -318,8 +347,15 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
     }
     size_t processed = 0;
     while (n || !eof) {
+        pause_search pause = {0};
+        int count = 0;
         /* Look ahead one sample so the last chunk is not cut needlessly. */
-        while (!eof && n <= (size_t)limit) {
+        while (!eof) {
+            if (detect_pauses && window >= RATE / 5) {
+                size_t available = n < (size_t)limit ? n : (size_t)limit;
+                count = microphone_pause(&pause, pcm, available);
+            }
+            if (count || n > (size_t)limit) break;
             size_t space = limit + 1 - n;
             size_t got = reader(buffer + n, space, reader_data);
             if (got > space) goto fail;
@@ -328,7 +364,7 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
             st.audio_sec += (double)got / RATE;
         }
         if (!n) break;
-        int count = n > (size_t)limit ? quiet_cut(pcm, limit, window) : (int)n;
+        if (!count) count = n > (size_t)limit ? quiet_cut(pcm, limit, window) : (int)n;
         int sound = 0;
         for (int i = 0; i < count; i++)
             if (pcm[i] != 0) {
@@ -367,8 +403,6 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
                                            count / 160, (double)processed / RATE))
                 goto fail;
             st.decode_ms += now_ms() - mid;
-            if (segment && out.len > start && !segment(out.text + start, segment_data))
-                goto fail;
         }
         processed += count;
         n -= count;
@@ -389,15 +423,14 @@ fail:
 
 char *cohere_transcribe(cohere_ctx *m, const float *pcm, size_t n, const cohere_options *opts,
                         cohere_stats *stats) {
-    return run(m, pcm, n, NULL, NULL, opts, stats, NULL, NULL);
+    return run(m, pcm, n, NULL, NULL, opts, stats, 0);
 }
 char *cohere_transcribe_stream(cohere_ctx *m, cohere_reader reader, void *data,
                                const cohere_options *opts, cohere_stats *stats) {
-    return run(m, NULL, 0, reader, data, opts, stats, NULL, NULL);
+    return run(m, NULL, 0, reader, data, opts, stats, 0);
 }
 
-char *cohere_stream_segments(cohere_ctx *m, cohere_reader reader, void *reader_data,
-                             const cohere_options *opts,
-                             int (*segment)(const char *, void *), void *segment_data) {
-    return run(m, NULL, 0, reader, reader_data, opts, NULL, segment, segment_data);
+char *cohere_transcribe_microphone_stream(cohere_ctx *m, cohere_reader reader, void *data,
+                                          const cohere_options *opts) {
+    return run(m, NULL, 0, reader, data, opts, NULL, 1);
 }

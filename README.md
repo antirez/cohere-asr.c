@@ -129,7 +129,10 @@ directory and speak when `Recording` appears on stderr.
 
 Press Ctrl+C to stop the default PipeWire microphone and write the complete
 transcript to stdout. Add `--stream` to print text while you speak.
-Streaming uses 3-second segments by default. Use `-S 8` for longer segments.
+Streaming can start decoding a short phrase after about 300 ms of quiet audio.
+For continuous speech, the default maximum segment length is 3 seconds.
+Use `-S` to change this limit. A search window below 0.2 seconds
+(`-W 0.1`, for example) disables pause detection and quiet cuts.
 Both modes process the remaining audio when you stop.
 
 Use `--type` to send text to the field with keyboard focus on Wayland.
@@ -140,12 +143,22 @@ this command in one terminal, focus another terminal or editor, and speak.
 ./cohere_asr_dictation -d cohere-transcribe-2.0-nano --language it --stream --type --toggle
 ```
 
-With `--toggle`, a second invocation stops the recording and delivers the
-last segment. You can bind the command to a key press in your window manager.
-Use absolute paths to the binary and the model in the shortcut. Keep
-the target field focused until the last words appear. Omit `--stream`
-to insert the complete transcript when recording ends. During typing, the
-client replaces line breaks and tabs with spaces.
+While the first recording is active, the second invocation behaves as follows.
+
+| How you start the client | What happens when you run the same command again | How to stop |
+| --- | --- | --- |
+| Without `--toggle` | Each invocation starts an independent recording. | Press Ctrl+C in the terminal that started that recording. |
+| With `--toggle` | The first invocation starts recording. The next invocation with `--toggle` stops that session. | Run the command again or press Ctrl+C in the original terminal. |
+
+Bind the toggle command to a key press in your window manager to stop
+while the target field has focus. Use absolute paths to the binary and
+the model in the shortcut. The recorder delivers any remaining words
+after it closes the microphone.
+
+`--stream` controls when the text appears. With `--stream --type`, each
+decoded text fragment goes to the focused field as soon as it is ready.
+Omit `--stream` to insert the complete transcript after recording.
+During typing, the client replaces line breaks and tabs with spaces.
 
 ### Long audio and streaming
 

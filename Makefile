@@ -78,8 +78,10 @@ PYTHON ?= python3
 test: test-blas
 test-dictation: cohere_asr_dictation
 	dbus-run-session -- $(PYTHON) tests/dictation.py ./cohere_asr_dictation "$(MODEL_DIR)"
-test-dictation-wayland: cohere_asr_dictation
-	dbus-run-session -- $(PYTHON) tests/dictation.py ./cohere_asr_dictation "$(MODEL_DIR)" --wayland
+build/test-typing: tests/typing.c dictation_wayland.h build/dictation_wayland.o build/virtual-keyboard-protocol.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -I. $< $(filter %.o,$^) $(shell pkg-config --libs wayland-client xkbcommon) -o $@
+test-dictation-wayland: cohere_asr_dictation build/test-typing
+	dbus-run-session -- $(PYTHON) tests/dictation.py ./cohere_asr_dictation "$(MODEL_DIR)" --wayland ./build/test-typing
 test-blas: cohere_asr build/api-blas
 test-cuda: cohere_asr_cuda build/api-cuda
 test-rocm: cohere_asr_rocm build/api-rocm

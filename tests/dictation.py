@@ -30,7 +30,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("model", type=Path)
-    parser.add_argument("--wayland", action="store_true", help="check typing on a private display")
+    parser.add_argument("--wayland", type=Path, nargs="?", const=Path("build/test-typing"),
+                        metavar="PROBE", help="check typing on a private display")
     args = parser.parse_args()
     binary, model = args.binary.resolve(), args.model.resolve()
     clip = model / "tests/audio/it_it-1694__row_000233.wav"
@@ -52,8 +53,8 @@ def main():
                                capture_output=True, timeout=15)
             assert p.returncode == 2 and not p.stdout, (invalid, p.stderr)
 
-        def start(cmd, stdout=subprocess.DEVNULL, stderr=None):
-            p = subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr)
+        def start(cmd, stdout=subprocess.DEVNULL, stderr=None, stdin=None):
+            p = subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr, stdin=stdin)
             stack.callback(stop, p)
             return p
 
@@ -116,11 +117,30 @@ def main():
                 assert text.count("bambini") == 1 and len(text) > 49, text
                 assert "\n" not in text and "\t" not in text
                 assert not (root / "source").read_bytes() and not stdout.read_bytes()
-            print("Focused terminal received live and final text, including the last words at stop")
+            # Keep the writer alive across fragments and change focus between writes.
+            # Include more unique characters than one keymap and a run longer than its event buffer.
+            marker = root / "probe-ready"
+            probe = start([args.wayland.resolve()], stdout=stack.enter_context(marker.open("wb")),
+                          stdin=subprocess.PIPE)
+            wait_for(lambda: marker.stat().st_size > 0, "typing probe")
+            for name, fragment in (("source", "È già "), ("target", "caffè! "),
+                                   ("target", "sì " * 120), ("source", "東京\nqui\t"),
+                                   ("target", "".join(chr(i) for i in range(32, 127)))):
+                subprocess.run([*sway, f'[app_id="{name}"] focus'], env=env, check=True,
+                               stdout=subprocess.DEVNULL)
+                field = root / name
+                expected = field.read_bytes() + fragment.replace("\n", " ").replace("\t", " ").encode()
+                probe.stdin.write(fragment.encode() + b"\0")
+                probe.stdin.flush()
+                wait_for(lambda: field.read_bytes() == expected, "exact fragment at cursor")
+            probe.stdin.close()
+            assert probe.wait(timeout=5) == 0
+            print("Live and final text, focus changes and exact Unicode fragments passed")
             return
 
         clients = []
-        for name, extra in (("final", ["-S", "3", "-W", "1"]), ("live", ["--stream", "--toggle"])):
+        for name, extra in (("final", ["-S", "3", "-W", "1"]), ("live", ["--stream", "--toggle"]),
+                            ("pause", ["--stream", "-S", "35"])):
             output = root / name
             log = root / (name + ".log")
             out = stack.enter_context(output.open("wb"))
@@ -139,12 +159,18 @@ def main():
         wait_for(lambda: (root / "live").stat().st_size > 0, "streaming text", timeout=60)
         player.wait(timeout=30)
         assert player.returncode == 0
+        # A pause in this 10-second recording must produce text before the
+        # 35-second maximum, while the microphone remains open.
+        wait_for(lambda: (root / "pause").stat().st_size > 0, "speech pause", timeout=10)
         assert (root / "final").read_bytes() == b"", "Default mode emitted text before SIGINT"
-        clients[0].send_signal(signal.SIGINT)
         # Stopping through a shortcut needs neither a model reload nor a display connection.
         subprocess.run([binary, "-d", root / "missing-model", "--type", "--toggle"],
                        env=env, check=True, timeout=5)
-        for client, name in zip(clients, ("final", "live")):
+        assert clients[1].wait(timeout=60) == 0, (root / "live.log").read_text()
+        for independent in (clients[0], clients[2]):
+            assert independent.poll() is None
+            independent.send_signal(signal.SIGINT)
+        for client, name in zip(clients, ("final", "live", "pause")):
             assert client.wait(timeout=60) == 0, (root / (name + ".log")).read_text()
             text = (root / name).read_text().lower()
             assert "bambini" in text and "estorsion" in text and text.endswith("\n"), text
