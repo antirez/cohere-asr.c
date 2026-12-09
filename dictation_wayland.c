@@ -1,0 +1,167 @@
+#define _GNU_SOURCE
+#include "dictation_wayland.h"
+#include "build/virtual-keyboard-client.h"
+#include <linux/input-event-codes.h>
+#include <locale.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <uchar.h>
+#include <unistd.h>
+#include <xkbcommon/xkbcommon.h>
+
+static void desktop_global(void *userdata, struct wl_registry *registry, uint32_t name,
+                           const char *interface, uint32_t version) {
+    (void)version;
+    struct desktop *d = userdata;
+    if (!d->seat && !strcmp(interface, wl_seat_interface.name))
+        d->seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
+    if (!d->manager && !strcmp(interface, zwp_virtual_keyboard_manager_v1_interface.name))
+        d->manager = wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
+}
+
+static void desktop_global_remove(void *userdata, struct wl_registry *registry, uint32_t name) {
+    (void)userdata;
+    (void)registry;
+    (void)name;
+}
+
+int desktop_connect(struct desktop *d) {
+    static const struct wl_registry_listener listener = {desktop_global, desktop_global_remove};
+    d->display = wl_display_connect(NULL);
+    if (!d->display) {
+        fprintf(stderr, "Cannot connect to Wayland. Run dictation in a Wayland session.\n");
+        return 0;
+    }
+    struct wl_registry *registry = wl_display_get_registry(d->display);
+    if (!registry) return 0;
+    wl_registry_add_listener(registry, &listener, d);
+    int result = wl_display_roundtrip(d->display);
+    wl_registry_destroy(registry);
+    if (result >= 0 && d->seat && d->manager) return 1;
+    fprintf(stderr, "The Wayland session does not expose a seat and the virtual keyboard protocol.\n");
+    return 0;
+}
+
+/* Use the physical codes of printable keys in the generated layout. */
+static const uint8_t text_keys[] = {
+    KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0, KEY_MINUS, KEY_EQUAL,
+    KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P, KEY_LEFTBRACE, KEY_RIGHTBRACE,
+    KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L, KEY_SEMICOLON, KEY_APOSTROPHE,
+    KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M, KEY_COMMA, KEY_DOT, KEY_SLASH, KEY_SPACE,
+    KEY_GRAVE, KEY_BACKSLASH, KEY_102ND,
+};
+enum { KEYMAP_BATCH = sizeof(text_keys) / sizeof(*text_keys) };
+
+static int send_keys(struct desktop *d, const xkb_keysym_t *symbols, size_t unique,
+                     const uint8_t *keys, size_t count) {
+    int fd = memfd_create("cohere-keymap", MFD_CLOEXEC);
+    if (fd < 0) return 0;
+    FILE *map = fdopen(fd, "w");
+    if (!map) {
+        close(fd);
+        return 0;
+    }
+
+    fputs("xkb_keymap { xkb_keycodes { minimum = 8; maximum = 255;\n", map);
+    for (size_t i = 0; i < unique; i++)
+        fprintf(map, "<K%03zu> = %d;\n", i, text_keys[i] + 8);
+    fputs("}; xkb_types { type \"ONE_LEVEL\" { modifiers = None; }; };\n"
+          "xkb_compatibility {}; xkb_symbols {\n", map);
+    for (size_t i = 0; i < unique; i++) {
+        char name[64];
+        xkb_keysym_get_name(symbols[i], name, sizeof(name));
+        fprintf(map, "key <K%03zu> { [ %s ] };\n", i, name);
+    }
+    fputs("}; };\n", map);
+    fputc(0, map);
+    long length = ftell(map);
+    if (ferror(map) || length < 0 || fflush(map) == EOF) {
+        fclose(map);
+        return 0;
+    }
+    /* A keyboard keeps its original map for all of its key events. */
+    struct zwp_virtual_keyboard_v1 *keyboard =
+        zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(d->manager, d->seat);
+    if (!keyboard) {
+        fclose(map);
+        return 0;
+    }
+    zwp_virtual_keyboard_v1_keymap(keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)length);
+    fclose(map);
+    zwp_virtual_keyboard_v1_modifiers(keyboard, 0, 0, 0, 0);
+    int ok = wl_display_roundtrip(d->display) >= 0;
+    /* A seat without a physical keyboard announces its new capability first. */
+    const struct timespec settle = {.tv_nsec = 50000000};
+    if (ok) nanosleep(&settle, NULL);
+
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint32_t time = (uint32_t)((uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+    for (size_t i = 0; ok && i < count; i++) {
+        zwp_virtual_keyboard_v1_key(keyboard, time, keys[i], WL_KEYBOARD_KEY_STATE_PRESSED);
+        zwp_virtual_keyboard_v1_key(keyboard, time, keys[i], WL_KEYBOARD_KEY_STATE_RELEASED);
+    }
+    if (ok) ok = wl_display_roundtrip(d->display) >= 0;
+    zwp_virtual_keyboard_v1_destroy(keyboard);
+    return ok && wl_display_roundtrip(d->display) >= 0;
+}
+
+static int type_text(struct desktop *d, const char *text) {
+    size_t left = strlen(text);
+    if (!left) return 1;
+    uint8_t *keys = malloc(left);
+    if (!keys) return 0;
+    locale_t utf8 = newlocale(LC_CTYPE_MASK, "C.UTF-8", NULL);
+    if (!utf8) {
+        free(keys);
+        return 0;
+    }
+    locale_t previous = uselocale(utf8);
+    int ok = 1;
+    mbstate_t state = {0};
+    xkb_keysym_t symbols[KEYMAP_BATCH];
+    size_t count = 0, unique = 0;
+    while (ok && left) {
+        char32_t ch;
+        size_t n = mbrtoc32(&ch, text, left, &state);
+        if (n == 0 || n > left) {
+            ok = 0;
+            break;
+        }
+        text += n;
+        left -= n;
+        /* Text separators must not turn into Enter or Tab key presses. */
+        if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+        if (ch < ' ' || (ch >= 0x7f && ch <= 0x9f)) continue;
+        xkb_keysym_t symbol = xkb_utf32_to_keysym(ch);
+        if (symbol == XKB_KEY_NoSymbol) continue;
+        size_t slot = 0;
+        while (slot < unique && symbols[slot] != symbol) slot++;
+        if (slot == KEYMAP_BATCH) {
+            ok = send_keys(d, symbols, unique, keys, count);
+            slot = count = unique = 0;
+        }
+        if (slot == unique) symbols[unique++] = symbol;
+        keys[count++] = text_keys[slot];
+    }
+    if (ok && count) ok = send_keys(d, symbols, unique, keys, count);
+    uselocale(previous);
+    freelocale(utf8);
+    free(keys);
+    return ok;
+}
+
+int desktop_type(const char *text, void *userdata) {
+    if (type_text(userdata, text)) return 1;
+    fputs("Could not type the complete transcription into the Wayland window.\n", stderr);
+    return 0;
+}
+
+void desktop_close(struct desktop *d) {
+    if (d->manager) zwp_virtual_keyboard_manager_v1_destroy(d->manager);
+    if (d->seat) wl_seat_destroy(d->seat);
+    if (d->display) wl_display_disconnect(d->display);
+}

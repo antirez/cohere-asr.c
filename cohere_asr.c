@@ -293,7 +293,8 @@ static int quiet_cut(const float *samples, int end, int window) {
     return best;
 }
 static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader, void *reader_data,
-                 const cohere_options *opts, cohere_stats *stats) {
+                 const cohere_options *opts, cohere_stats *stats,
+                 int (*segment)(const char *, void *), void *segment_data) {
     cohere_options defaults = {0};
     if (!opts) opts = &defaults;
     int lang = cohere_language_id(opts->language);
@@ -366,6 +367,8 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
                                            count / 160, (double)processed / RATE))
                 goto fail;
             st.decode_ms += now_ms() - mid;
+            if (segment && out.len > start && !segment(out.text + start, segment_data))
+                goto fail;
         }
         processed += count;
         n -= count;
@@ -386,9 +389,15 @@ fail:
 
 char *cohere_transcribe(cohere_ctx *m, const float *pcm, size_t n, const cohere_options *opts,
                         cohere_stats *stats) {
-    return run(m, pcm, n, NULL, NULL, opts, stats);
+    return run(m, pcm, n, NULL, NULL, opts, stats, NULL, NULL);
 }
 char *cohere_transcribe_stream(cohere_ctx *m, cohere_reader reader, void *data,
                                const cohere_options *opts, cohere_stats *stats) {
-    return run(m, NULL, 0, reader, data, opts, stats);
+    return run(m, NULL, 0, reader, data, opts, stats, NULL, NULL);
+}
+
+char *cohere_stream_segments(cohere_ctx *m, cohere_reader reader, void *reader_data,
+                             const cohere_options *opts,
+                             int (*segment)(const char *, void *), void *segment_data) {
+    return run(m, NULL, 0, reader, reader_data, opts, NULL, segment, segment_data);
 }

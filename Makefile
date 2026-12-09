@@ -13,6 +13,8 @@ CUDA_ARCH ?= native
 ROCM_PATH ?= /opt/rocm
 HIPCC ?= $(ROCM_PATH)/bin/hipcc
 GPU_ARCH ?= gfx1151
+WAYLAND_SCANNER ?= wayland-scanner
+KEYBOARD_XML = protocols/virtual-keyboard-unstable-v1.xml
 ifneq (,$(filter gfx11%,$(GPU_ARCH)))
 HIP_FLAGS += -DCOHERE_GFX11
 endif
@@ -20,12 +22,13 @@ endif
 CORE = build/cohere_asr.o build/timing.o build/checkpoint.o build/audio.o
 CLI = build/main.o $(CORE)
 HEADERS = internal.h backend.h cohere_asr.h ops.h
-.PHONY: all blas cuda rocm metal clean
+.PHONY: all blas cuda rocm metal dictation clean
 all: blas
 blas: cohere_asr
 cuda: cohere_asr_cuda
 rocm: cohere_asr_rocm
 metal: cohere_asr_metal
+dictation: cohere_asr_dictation
 
 build:
 	mkdir -p $@
@@ -34,6 +37,18 @@ build/%.o: %.c $(HEADERS) | build
 build/cpu.o: CPPFLAGS += $(BLAS_CFLAGS) $(OMP_FLAGS)
 cohere_asr: $(CLI) build/cpu.o
 	$(CC) $(LDFLAGS) $^ $(BLAS_LIBS) $(OMP_FLAGS) -lm -o $@
+build/dictation.o: CPPFLAGS += $(shell pkg-config --cflags libpipewire-0.3)
+build/dictation.o build/dictation_wayland.o: dictation_wayland.h
+build/virtual-keyboard-client.h: $(KEYBOARD_XML) | build
+	$(WAYLAND_SCANNER) client-header $< $@
+build/virtual-keyboard-protocol.c: $(KEYBOARD_XML) | build
+	$(WAYLAND_SCANNER) private-code $< $@
+build/virtual-keyboard-protocol.o: build/virtual-keyboard-protocol.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags wayland-client) -std=c11 -c $< -o $@
+build/dictation_wayland.o: build/virtual-keyboard-client.h
+build/dictation_wayland.o: CPPFLAGS += $(shell pkg-config --cflags wayland-client xkbcommon)
+cohere_asr_dictation: build/dictation.o build/dictation_wayland.o build/virtual-keyboard-protocol.o libcohere_asr.a
+	$(CC) $(LDFLAGS) $^ $(BLAS_LIBS) $(OMP_FLAGS) $(shell pkg-config --libs libpipewire-0.3 wayland-client xkbcommon) -lm -o $@
 build/cuda.o: gpu.cu gpu_kernels.h $(HEADERS) | build
 	$(NVCC) -std=c++17 -O3 -arch=$(CUDA_ARCH) -c $< -o $@
 cohere_asr_cuda: $(CLI) build/cuda.o
@@ -49,7 +64,7 @@ build/metal.o: metal.m build/shaders.h $(HEADERS) | build
 cohere_asr_metal: $(CLI) build/metal.o
 	$(CC) $^ -framework Foundation -framework Metal -o $@
 clean:
-	rm -rf build cohere_asr cohere_asr_cuda cohere_asr_rocm cohere_asr_metal libcohere_asr*.a
+	rm -rf build cohere_asr cohere_asr_dictation cohere_asr_cuda cohere_asr_rocm cohere_asr_metal libcohere_asr*.a
 
 # Link the archive for one backend with its corresponding libraries above.
 libcohere_asr.a: $(CORE) build/cpu.o
@@ -59,8 +74,12 @@ libcohere_asr_%.a: $(CORE) build/%.o
 
 MODEL_DIR ?= cohere-transcribe-2.0-nano
 PYTHON ?= python3
-.PHONY: test test-blas test-cuda test-rocm test-metal
+.PHONY: test test-blas test-cuda test-rocm test-metal test-dictation test-dictation-wayland
 test: test-blas
+test-dictation: cohere_asr_dictation
+	dbus-run-session -- $(PYTHON) tests/dictation.py ./cohere_asr_dictation "$(MODEL_DIR)"
+test-dictation-wayland: cohere_asr_dictation
+	dbus-run-session -- $(PYTHON) tests/dictation.py ./cohere_asr_dictation "$(MODEL_DIR)" --wayland
 test-blas: cohere_asr build/api-blas
 test-cuda: cohere_asr_cuda build/api-cuda
 test-rocm: cohere_asr_rocm build/api-rocm

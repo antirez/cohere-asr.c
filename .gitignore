@@ -1,5 +1,6 @@
 /build/
 /cohere_asr
+/cohere_asr_dictation
 /cohere_asr_cuda
 /cohere_asr_rocm
 /cohere_asr_metal

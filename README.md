@@ -38,6 +38,7 @@ describe the weights, supported uses and licensing.
 | Target | Executable | Requirements |
 | --- | --- | --- |
 | `make blas` or `make` | `cohere_asr` | OpenBLAS with CBLAS headers |
+| `make dictation` | `cohere_asr_dictation` | Linux, OpenBLAS, PipeWire, Wayland client and libxkbcommon development files, `wayland-scanner` |
 | `make cuda` | `cohere_asr_cuda` | CUDA Toolkit, nvcc and cuBLAS |
 | `make rocm` | `cohere_asr_rocm` | ROCm, hipcc and rocBLAS |
 | `make metal` | `cohere_asr_metal` | Apple silicon, macOS command line tools and xxd |
@@ -117,6 +118,35 @@ printf 'it\tverbatim\tfirst.wav\nauto\tclean\tsecond.wav\n' | \
     ./cohere_asr_rocm -d cohere-transcribe-2.0 --batch --json --silent
 ```
 
+### Microphone dictation on Linux
+
+Build the microphone client with `make dictation`. Run it with the model
+directory and speak when `Recording` appears on stderr.
+
+```sh
+./cohere_asr_dictation -d cohere-transcribe-2.0-nano --language it > transcript.txt
+```
+
+Press Ctrl+C to stop the default PipeWire microphone and write the complete
+transcript to stdout. Add `--stream` to print text while you speak.
+Streaming uses 3-second segments by default. Use `-S 8` for longer segments.
+Both modes process the remaining audio when you stop.
+
+Use `--type` to send text to the field with keyboard focus on Wayland.
+The compositor must support the virtual keyboard protocol. For example, run
+this command in one terminal, focus another terminal or editor, and speak.
+
+```sh
+./cohere_asr_dictation -d cohere-transcribe-2.0-nano --language it --stream --type --toggle
+```
+
+With `--toggle`, a second invocation stops the recording and delivers the
+last segment. You can bind the command to a key press in your window manager.
+Use absolute paths to the binary and the model in the shortcut. Keep
+the target field focused until the last words appear. Omit `--stream`
+to insert the complete transcript when recording ends. During typing, the
+client replaces line breaks and tabs with spaces.
+
 ### Long audio and streaming
 
 The encoder processes up to 35 seconds at a time. For longer audio the
@@ -189,6 +219,8 @@ Free returned strings and PCM with `free` and release the context with `cohere_f
 ```sh
 ./download_model.py nano --tests
 make test                   # OpenBLAS
+make test-dictation         # Linux, PipeWire tools, WirePlumber 0.5+ and dbus-run-session
+make test-dictation-wayland # also requires Sway and foot
 make test-rocm              # or test-cuda, test-metal
 ./download_model.py 2b --tests
 make test-rocm MODEL_DIR=cohere-transcribe-2.0

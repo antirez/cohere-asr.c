@@ -6,6 +6,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* Deliver each completed segment with its leading separator. A zero return
+ * from the callback aborts decoding. The caller owns the returned transcript. */
+char *cohere_stream_segments(cohere_ctx *model, cohere_reader reader, void *reader_data,
+                             const cohere_options *opts,
+                             int (*segment)(const char *text, void *data), void *segment_data);
+
 enum {
     VOCAB = 16384,
     DEC = 1024,
