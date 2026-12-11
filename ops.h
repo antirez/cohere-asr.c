@@ -14,6 +14,7 @@ enum operation {
     CACHE,
     WINDOW,
     ADD_SUB,
+    ADD_PAIRS,
     GELU,
     GROUP_NORM,
     NUM_OPS

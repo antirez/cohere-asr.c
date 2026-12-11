@@ -17,7 +17,7 @@ ifneq (,$(filter gfx11%,$(GPU_ARCH)))
 HIP_FLAGS += -DCOHERE_GFX11
 endif
 
-CORE = build/cohere_asr.o build/timing.o build/checkpoint.o build/audio.o
+CORE = build/cohere_asr.o build/hotwords.o build/timing.o build/checkpoint.o build/audio.o
 CLI = build/main.o $(CORE)
 HEADERS = internal.h backend.h cohere_asr.h ops.h
 .PHONY: all blas cuda rocm metal clean

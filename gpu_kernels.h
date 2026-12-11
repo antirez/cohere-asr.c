@@ -122,6 +122,9 @@ KERNEL void pointwise(FLOAT_ARGS) {
     case ADD_SUB:
         y[i] += a[(idx / 2048) * 256 + idx % 256] + b[idx % 2048];
         break;
+    case ADD_PAIRS: /* (index, value), each index once */
+        y[(int)a[2 * i]] += a[2 * i + 1];
+        break;
     case GELU: {
         float x = a[i] + b[idx % 256];
         // Normal CDF via the Abramowitz and Stegun 7.1.26 approximation.

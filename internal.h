@@ -50,8 +50,10 @@ typedef struct {
     float *scores, *boundaries;
     struct bpe *bpe;
 } timing;
+typedef struct hotwords hotwords;
 struct cohere_ctx {
     timing *times;
+    hotwords *hot;
     device *dev;
     int width, nenc, ndec;
     char *vocab[VOCAB];
@@ -60,7 +62,7 @@ struct cohere_ctx {
     dec_layer dec[8];
     buf enc_norm, bridge, embedding, dec_norm;
     /* Scratch storage, sized once for the largest supported chunk. */
-    buf mel, sub1, sub2, x, z, u, v, q, k, val, att, projected, logits, scores;
+    buf mel, sub1, sub2, x, z, u, v, q, k, val, att, projected, logits, scores, bonus;
     float *features;
     /* Parallel decoding: per-slot caches and audio keys, allocated on first use. */
     int slots;
@@ -74,6 +76,9 @@ void timing_forward(cohere_ctx *m, int layer, int steps, int frames);
 int mostly_cjk(const char *text);
 int align_words(cohere_ctx *m, const cohere_options *opts, const char *text, const int *pieces,
                 int npieces, int lang, int frames, double offset);
+int hotwords_init(cohere_ctx *m, const cohere_options *opts);
+void hotwords_add(cohere_ctx *m, int row, const int *ids, int n);
+int hotwords_upload(cohere_ctx *m);
 int load_checkpoint(cohere_ctx *ctx, const char *dir);
 void log_mel(float *features, const float *samples, int count);
 double now_ms(void);

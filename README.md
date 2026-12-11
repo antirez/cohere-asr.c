@@ -103,6 +103,8 @@ ffmpeg -v error -i note.ogg -f s16le -ar 16000 -ac 1 - | \
   Diagnostics and performance counters go to stderr. `--silent` buffers
   the final answer and suppresses routine diagnostics. `-t N` sets the
   CPU worker count, default 8. GPU builds ignore this option.
+* `--hotwords FILE` names terms to prefer, one per line, for example the
+  people and places of a meeting. See [below](#hotwords).
 * `--json` writes one object per recording with `file`, `text`, `audio_s`,
   `wall_ms`, `encoder_ms`, `decoder_ms`, `tokens` and `segments`.
   `--timestamps` implies JSON and adds `words`, an array of
@@ -150,6 +152,25 @@ sentences in the same window. Smaller chunks can help with repetition.
 The decoder enforces the released 512-token generation limit and reports
 an error on exhaustion.
 
+### Hotwords
+
+```sh
+./cohere_asr_cuda -d cohere-transcribe-2.0 -i council.wav --clean --hotwords names.txt
+```
+
+Greedy decoding adds a bonus to the logit of each token that starts a term
+in the list, and twice the bonus to a token that continues a term already
+begun. A token that does both gets the sum. At the default bonus a clear word
+is normally left alone and a doubtful one moves towards the list.
+`--hotwords` is enough for normal use. The optional `--boost X` changes the
+bonus from its default of 1 and has no effect without a list. Higher values
+correct a few more names but also insert wrong ones. Above 2 the decoder can
+repeat a name until it reaches the token limit, which fails the request.
+List a person in both orders if both are spoken. A list for the wrong
+subject slightly lowers accuracy. Terms are matched as written, including
+case, and should use composed standard characters (NFKC). A list is UTF-8
+text of up to 4096 tokens, counting one extra per term: roughly 600 names.
+
 ### C library
 
 See [cohere_asr.h](cohere_asr.h) and the [executable API test](tests/api.c).
@@ -165,7 +186,7 @@ Load a context once with `cohere_load(dir, threads)`. Initialize
 float samples to `cohere_transcribe` or supply a reader function to
 `cohere_transcribe_stream`. The latter uses the options' chunk length,
 so set `segment_sec` and `search_sec` explicitly for shorter live windows.
-Set `emit` for incremental text. For word times, load with
+Set `emit` for incremental text and `hotwords` for preferred terms. For word times, load with
 `cohere_load_timed` and set `word`. Both callbacks receive `userdata`
 and transient strings valid during the call. Serialize requests per
 context. OpenBLAS thread selection is process-wide. Passing zero for
@@ -195,6 +216,9 @@ Free returned strings and PCM with `free` and release the context with `cohere_f
   Dense GPU weights are FP16 with FP32 accumulation and residuals.
   A single pass normalizes each self-attention head, applies rotary
   embeddings and writes decoder keys into the cache.
+* [hotwords.c](hotwords.c) tokenizes the preferred terms and finds, before
+  each token, which of them the text has begun. Only the index and bonus of
+  the affected logits are sent to the device.
 * [timing.c](timing.c) runs the auxiliary CTC and word-boundary heads,
   tokenizes the recognized text with a second BPE vocabulary, and uses
   dynamic programming to align words and refine boundaries on a 10 ms

@@ -108,6 +108,34 @@ def main():
     assert repeated["segments"] == 4
     assert repeated["text"] == " ".join([expected]*4)
 
+    # A large boost rewrites a word the model hears clearly ("barbule"). The
+    # bonuses must not depend on how many chunks decode together, nor on
+    # graph replay.
+    two = lead + bytes(7*32000) + pcm
+    with tempfile.TemporaryDirectory() as tmp:
+        terms = Path(tmp) / "terms.txt"
+
+        def prefer(text, boost, *extra, graphs="1"):
+            terms.write_bytes(text.encode())
+            return run("--stdin", "--silent", "--language", "it", "--hotwords", str(terms),
+                       "--boost", boost, *extra, data=two,
+                       env=dict(os.environ, COHERE_GRAPHS=graphs))
+
+        plain = run("--stdin", "--silent", "--language", "it", data=two)
+        assert "barbule" in plain and "barbole" not in plain
+        assert prefer("barbole\n", "0.000001") == plain
+        assert prefer("", "6") == plain
+        biased = prefer("\ufeffbarbole \r\n\r\n", "6", "-P", "1")
+        assert "barbole" in biased and "barbule" not in biased
+        assert prefer("barbole", "6", "-P", "1", graphs="0") == biased
+        assert prefer("barbole", "6", "-P", "2") == biased
+        assert prefer("a"*255 + "\n", "0.000001") == plain
+        assert prefer("a\n"*2048, "0.000001") == plain
+        for text in ("a"*256, "a"*255 + " a", "a\n"*2049, "barbole\0"):
+            terms.write_text(text)
+            run("--stdin", "--hotwords", str(terms), data=lead, fail=True)
+        run("--stdin", "--hotwords", str(Path(tmp) / "missing"), data=lead, fail=True)
+
     if args.check_parallel:
         # 55 simultaneous prompts exceed the old Nano encoder-sized buffers.
         # An extra chunk forces a slot to be reused, even at the 64-slot limit.

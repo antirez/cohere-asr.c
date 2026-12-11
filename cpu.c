@@ -334,6 +334,9 @@ void launch(device *d, enum operation op, buf dst, buf src, buf weight, buf extr
         PARALLEL(n >= 32768)
         for (int i = 0; i < n; i++) y[i] += a[(i / 2048) * 256 + i % 256] + b[i % 2048];
         break;
+    case ADD_PAIRS:
+        for (int i = 0; i < n; i++) y[(int)a[2 * i]] += a[2 * i + 1];
+        break;
     case GELU:
         PARALLEL(n >= 32768)
         for (int i = 0; i < n; i++) {

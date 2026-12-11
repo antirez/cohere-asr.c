@@ -106,6 +106,7 @@ void cohere_free(cohere_ctx *m) {
         free(m->times);
     }
     free(m->features);
+    free(m->hot);
     free(m);
 }
 
@@ -216,14 +217,19 @@ static void decode_step(cohere_ctx *m, int t, const int *tokens, int pos, int ro
     launch(d, NORM, m->z, m->x, m->dec_norm, NULL, 1, DEC, (rows - 1) * DEC, 0);
     linear(d, m->logits, m->z, m->embedding, 1, VOCAB, DEC);
 }
-static int decode(cohere_ctx *m, int t, const int *prompt, int token, int pos) {
+/* Choose the token that follows the n decoded so far. */
+static int decode(cohere_ctx *m, int t, const int *prompt, const int *ids, int n) {
     device *d = m->dev;
-    if (pos == PROMPT - 1)
+    int pos = PROMPT - 1 + n;
+    hotwords_add(m, 0, ids, n);
+    int bonuses = hotwords_upload(m);
+    if (!n)
         decode_step(m, t, prompt, 0, PROMPT);
-    else if (!dev_replay(d, token, pos, t)) {
-        decode_step(m, t, &token, pos, 1);
-        if (!dev_commit(d)) decode_step(m, t, &token, pos, 1);
+    else if (!dev_replay(d, ids[n - 1], pos, t)) {
+        decode_step(m, t, ids + n - 1, pos, 1);
+        if (!dev_commit(d)) decode_step(m, t, ids + n - 1, pos, 1);
     }
+    if (bonuses) launch(d, ADD_PAIRS, m->logits, m->bonus, NULL, NULL, bonuses, 0, 0, 0);
     return top_token(d, m->logits);
 }
 
@@ -339,6 +345,7 @@ static int parallel_init(cohere_ctx *m, int slots) {
 static int parallel_step(cohere_ctx *m, int rows, int selected, int *ids) {
     device *d = m->dev;
     const int dim = DEC / 8, cache = LIMIT * KV, audio = MAX_STEPS * DEC;
+    int bonuses = hotwords_upload(m);
     rows_launch(d, ROW_EMBED, m->x, m->embedding, NULL, NULL, rows, 0, 0, 0);
     for (int i = 0; i < m->ndec; i++) {
         dec_layer *l = m->dec + i;
@@ -365,6 +372,7 @@ static int parallel_step(cohere_ctx *m, int rows, int selected, int *ids) {
     rows_launch(d, ROW_GATHER, m->u, m->x, NULL, NULL, selected, DEC, 0, 0);
     launch(d, NORM, m->z, m->u, m->dec_norm, NULL, selected, DEC, 0, 0);
     linear(d, m->slot_logits, m->z, m->embedding, selected, VOCAB, DEC);
+    if (bonuses) launch(d, ADD_PAIRS, m->slot_logits, m->bonus, NULL, NULL, bonuses, 0, 0, 0);
     return rows_select(d, m->slot_logits, selected, ids);
 }
 static void keep_word(const char *word, double start, double end, void *arg) {
@@ -520,6 +528,7 @@ static char *run_parallel(cohere_ctx *m, const float *pcm, size_t n, const coher
                 rtok[nrows] = first ? slot[s].last : prompt[j];
                 rframes[nrows] = slot[s].frames;
             }
+            hotwords_add(m, selected, slot[s].ids, slot[s].nids);
             rsel[selected] = nrows - 1;
             owner[selected++] = s;
         }
@@ -572,6 +581,7 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
     if (!m || (opts->word && !m->times) || (!reader && (!pcm || !n)) || lang < 0 ||
         !(seg >= 1 && seg <= 35) || !(win >= 0 && win <= 35))
         return NULL;
+    if (!hotwords_init(m, opts)) return NULL;
     int limit = (int)(seg * RATE), window = (int)(fmin(win, seg / 2) * RATE);
     if (!reader && opts->parallel != 1 && n > (size_t)limit) {
         int fit = dev_parallel(m->dev, slot_bytes(m));
@@ -616,14 +626,15 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
             if (!t) goto fail;
             double mid = now_ms();
             st.encode_ms += mid - begin;
-            int id = 0, pieces[LIMIT], npieces = 0;
+            int id = 0, ids[LIMIT], pieces[LIMIT], npieces = 0;
             size_t start = out.len;
             out.first = 1;
-            for (int pos = PROMPT - 1; pos < LIMIT - 1; pos++) {
-                id = decode(m, t, prompt, id, pos);
+            while (npieces < LIMIT - PROMPT) {
+                id = decode(m, t, prompt, ids, npieces);
                 if (id < 0 || id >= VOCAB) goto fail;
                 if (id == 3) break;
                 if (!piece(&out, m, id)) goto fail;
+                ids[npieces] = id;
                 int end = (int)(out.len - start);
                 /* Individual fallback bytes have no standalone word in the
                  * processor's Japanese/Chinese piece-level alignment. */

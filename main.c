@@ -17,6 +17,8 @@ static void usage(FILE *f) {
                "  -W SECONDS              quiet-cut window, (0,35] (default 5)\n"
                "  -P CHUNKS               chunks of a file decoded together, 1..64 (CUDA, default\n"
                "                          up to 16 by free memory; 1 decodes them in order)\n"
+               "  --hotwords FILE         names and terms to prefer, one per line\n"
+               "  --boost X               change the --hotwords bonus (default 1, above 2 text can loop)\n"
                "  -t THREADS              CPU worker count (default 8)\n"
                "  --silent                print only the completed transcript\n"
                "  --timestamps            JSON with word start and end times in seconds\n"
@@ -116,6 +118,22 @@ static int transcribe(cohere_ctx *m, const char *path, cohere_options *opts, int
     free(text);
     return 0;
 }
+static char *read_text(const char *path) {
+    char *text = NULL;
+    size_t cap = 0;
+    FILE *f = fopen(path, "r");
+    if (f && getdelim(&text, &cap, 0, f) < 0 && feof(f)) { /* an empty file */
+        free(text);
+        text = calloc(1, 1);
+    }
+    if (!f || !feof(f)) { /* a zero byte also stops before the end */
+        fprintf(stderr, "Cannot read %s as text\n", path);
+        free(text);
+        text = NULL;
+    }
+    if (f) fclose(f);
+    return text;
+}
 static int mode(const char *s) {
     return !strcmp(s, "clean") ? 1 : !strcmp(s, "verbatim") ? 0 : -1;
 }
@@ -127,7 +145,7 @@ static double numeric(const char *s) {
 }
 int main(int argc, char **argv) {
     cohere_options opts = {0};
-    const char *dir = NULL;
+    const char *dir = NULL, *terms = NULL;
     int files = 0, stream = 0, raw = 0, batch = 0, silent = 0, json = 0, threads = 8;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -172,6 +190,11 @@ int main(int argc, char **argv) {
             double n = numeric(argv[++i]);
             if (n < 1 || n > MAX_SLOTS || n != (int)n) goto bad;
             opts.parallel = (int)n;
+        } else if (!strcmp(a, "--hotwords"))
+            terms = argv[++i];
+        else if (!strcmp(a, "--boost")) {
+            opts.hotword_boost = numeric(argv[++i]);
+            if (!(opts.hotword_boost > 0 && opts.hotword_boost <= 100)) goto bad;
         } else if (!strcmp(a, "-t")) {
             double n = numeric(argv[++i]);
             if (n < 1 || n > 1024 || n != (int)n) goto bad;
@@ -189,6 +212,9 @@ int main(int argc, char **argv) {
         if (!opts.segment_sec) opts.segment_sec = 8;
         if (!opts.search_sec) opts.search_sec = 1;
     }
+    char *hotwords = terms ? read_text(terms) : NULL;
+    if (terms && !hotwords) return 1;
+    opts.hotwords = hotwords;
     double start = now_ms();
     cohere_ctx *m = opts.word ? cohere_load_timed(dir, threads) : cohere_load(dir, threads);
     if (!m) {
@@ -231,6 +257,7 @@ int main(int argc, char **argv) {
     else
         for (int i = 0; i < files; i++) status |= transcribe(m, argv[i], &opts, silent, json, 0);
     cohere_free(m);
+    free(hotwords);
     return status;
 bad:
     usage(stderr);
