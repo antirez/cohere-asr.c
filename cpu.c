@@ -1,6 +1,8 @@
 #include "internal.h"
+#include <assert.h>
 #include <cblas.h>
-#if defined(__AVX512F__)
+#if defined(_OPENMP) && (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__)))
+#define PACKED_MATVEC
 #include <immintrin.h>
 #endif
 #include <math.h>
@@ -13,11 +15,14 @@
 #define PARALLEL(condition)
 #endif
 
+enum { PANEL_ROWS = 32, PANEL_FLOATS = PANEL_ROWS * 4096 };
+
 /* OpenBLAS receives the same [output,input] weight layout as the model.
  * The eight attention heads have independent workspaces. */
 struct device {
     void *allocations[2304];
     int used, threads;
+    float *panels; /* one scratch panel per OpenMP worker */
     float scores[8][LIMIT * LIMIT];
 };
 const char *cohere_backend(void) {
@@ -32,6 +37,9 @@ device *dev_open(int threads) {
     int available = omp_get_num_procs();
     d->threads = threads > 0 ? (threads < available ? threads : available) : 1;
     if (threads > 0) openblas_set_num_threads(1);
+#if defined(PACKED_MATVEC) && !defined(__AVX512F__)
+    if (d->threads > 1) d->panels = dev_alloc(d, (size_t)d->threads * PANEL_FLOATS, NULL);
+#endif
 #else
     if (threads > 0) openblas_set_num_threads(threads);
 #endif
@@ -57,8 +65,8 @@ buf dev_alloc(device *d, size_t count, const float *init) {
     if (init) memcpy(p, init, count * 4);
     return p;
 }
-/* Dense weights have a cache-line header. Keep the original 16 bits
- * for per-token decoder projections when parallel SIMD is available. */
+/* Dense weights have a cache-line header. Keep the original 16 bits for
+ * token projections, and for audio when panel storage is available. */
 typedef struct {
     int packed;
     char pad[60];
@@ -70,13 +78,14 @@ static float expand(uint16_t word) {
     return x;
 }
 buf dev_weight(device *d, size_t count, const uint16_t *src, int per_token) {
-#if defined(_OPENMP) && defined(__AVX512F__)
-    int packed = per_token && d->threads > 1;
+#ifdef PACKED_MATVEC
+    int packed = d->panels || (per_token && d->threads > 1);
 #else
     (void)per_token;
     int packed = 0;
 #endif
-    cpu_matrix *w = dev_alloc(d, sizeof(cpu_matrix) / 4 + (packed ? (count + 1) / 2 : count), NULL);
+    size_t storage = packed ? (count + 1) / 2 : count;
+    cpu_matrix *w = dev_alloc(d, sizeof(cpu_matrix) / 4 + storage, NULL);
     if (!w) return NULL;
     w->packed = packed;
     if (packed)
@@ -87,25 +96,66 @@ buf dev_weight(device *d, size_t count, const uint16_t *src, int per_token) {
     }
     return w;
 }
-#if defined(_OPENMP) && defined(__AVX512F__)
+#ifdef PACKED_MATVEC
+#if defined(__AVX512F__)
 static inline __m512 widen16(const uint16_t *p) {
     return _mm512_castsi512_ps(
         _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)p)), 16));
 }
-static void matvec(device *d, float *out, const float *x, const uint16_t *w, int n, int k) {
-    /* Decoder widths are 1024 and 3072. Widen weights exactly and keep
-     * activations and all multiply-accumulates in FP32. */
+static inline float dot_bf16(const uint16_t *row, const float *x, int k) {
+    __m512 a = _mm512_setzero_ps(), b = a, c = a, e = a;
+    for (int j = 0; j < k; j += 64) {
+        a = _mm512_fmadd_ps(widen16(row + j), _mm512_loadu_ps(x + j), a);
+        b = _mm512_fmadd_ps(widen16(row + j + 16), _mm512_loadu_ps(x + j + 16), b);
+        c = _mm512_fmadd_ps(widen16(row + j + 32), _mm512_loadu_ps(x + j + 32), c);
+        e = _mm512_fmadd_ps(widen16(row + j + 48), _mm512_loadu_ps(x + j + 48), e);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a, b), _mm512_add_ps(c, e)));
+}
+#else
+static inline __m256 widen8(const uint16_t *p) {
+    return _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p)), 16));
+}
+static inline float dot_bf16(const uint16_t *row, const float *x, int k) {
+    __m256 a = _mm256_setzero_ps(), b = a, c = a, e = a;
+    for (int j = 0; j < k; j += 32) {
+        a = _mm256_fmadd_ps(widen8(row + j), _mm256_loadu_ps(x + j), a);
+        b = _mm256_fmadd_ps(widen8(row + j + 8), _mm256_loadu_ps(x + j + 8), b);
+        c = _mm256_fmadd_ps(widen8(row + j + 16), _mm256_loadu_ps(x + j + 16), c);
+        e = _mm256_fmadd_ps(widen8(row + j + 24), _mm256_loadu_ps(x + j + 24), e);
+    }
+    __m256 v = _mm256_add_ps(_mm256_add_ps(a, b), _mm256_add_ps(c, e));
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    h = _mm_add_ss(h, _mm_shuffle_ps(h, h, _MM_SHUFFLE(1, 1, 1, 1)));
+    return _mm_cvtss_f32(h);
+}
+#endif
+static void packed_linear(device *d, float *out, const float *x, const uint16_t *w, int m, int n,
+                          int k) {
+    /* A prompt or a confirmed prefix shares each weight row across several tokens.
+     * Keep the row in cache and enter the parallel region once per projection. */
     PARALLEL(1)
     for (int i = 0; i < n; i++) {
-        const uint16_t *row = w + i * k;
-        __m512 a = _mm512_setzero_ps(), b = a, c = a, e = a;
-        for (int j = 0; j < k; j += 64) {
-            a = _mm512_fmadd_ps(widen16(row + j), _mm512_loadu_ps(x + j), a);
-            b = _mm512_fmadd_ps(widen16(row + j + 16), _mm512_loadu_ps(x + j + 16), b);
-            c = _mm512_fmadd_ps(widen16(row + j + 32), _mm512_loadu_ps(x + j + 32), c);
-            e = _mm512_fmadd_ps(widen16(row + j + 48), _mm512_loadu_ps(x + j + 48), e);
-        }
-        out[i] = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a, b), _mm512_add_ps(c, e)));
+        const uint16_t *row = w + (size_t)i * k;
+        for (int r = 0; r < m; r++) out[r * n + i] = dot_bf16(row, x + r * k, k);
+    }
+}
+/* The encoder repeatedly reads the same large matrices for short windows.
+ * Expand contiguous output rows in each worker's scratch space just before
+ * BLAS uses them. The widest input is the 4096-channel subsampling output. */
+static void panel_linear(device *d, float *out, const float *x, const uint16_t *w, int m, int n,
+                         int k) {
+    assert(k <= PANEL_FLOATS / PANEL_ROWS);
+    PARALLEL(1)
+    for (int i = 0; i < n; i += PANEL_ROWS) {
+        int rows = n - i < PANEL_ROWS ? n - i : PANEL_ROWS;
+        float *panel = d->panels + (size_t)omp_get_thread_num() * PANEL_FLOATS;
+        const uint16_t *src = w + (size_t)i * k;
+        for (int j = 0; j < rows * k; j++) panel[j] = expand(src[j]);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, m, rows, k, 1, x, k, panel, k, 0,
+                    out + i, n);
     }
 }
 #endif
@@ -121,9 +171,12 @@ void linear(device *d, buf y, buf x, buf w, int m, int n, int k) {
     (void)d;
     cpu_matrix *weight = w;
     w = weight + 1;
-#if defined(_OPENMP) && defined(__AVX512F__)
+#ifdef PACKED_MATVEC
     if (weight->packed) {
-        for (int r = 0; r < m; r++) matvec(d, (float *)y + r * n, (float *)x + r * k, w, n, k);
+        if (d->panels && m > PROMPT)
+            panel_linear(d, y, x, w, m, n, k);
+        else
+            packed_linear(d, y, x, w, m, n, k);
         return;
     }
 #endif

@@ -68,9 +68,11 @@ dependency. The build targets 64-bit little-endian Linux and macOS.
   `make blas OMP_FLAGS=` for a build using only OpenBLAS threading.
   With OpenMP, workers divide the output columns of each large projection
   and run single-threaded BLAS calls. They also parallelize attention heads
-  and the larger elementwise operations. On AVX-512 with multiple workers,
-  decoder projections retain the original BF16 weights and widen them to
-  FP32 in registers. CPU matrix products accumulate in FP32.
+  and the larger elementwise operations. With multiple workers on AVX2/FMA
+  or AVX-512, decoder projections retain the original BF16 weights and
+  widen them to FP32 in registers. On AVX2/FMA CPUs without AVX-512, the
+  encoder also keeps BF16 weights. Each worker expands a block of rows
+  for OpenBLAS as needed. CPU matrix products accumulate in FP32.
 * Run `make clean` before changing architecture or compiler flags.
   It leaves checkpoints and fixtures in place.
 
