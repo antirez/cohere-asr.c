@@ -101,6 +101,13 @@ def main():
     assert all(x[2] <= y[1] for x, y in zip(words, words[1:]))
     assert next(t for w, t, _ in words if w.lower() == "bambini") >= 32
 
+    # The same half second over and over can make the decoder loop up to its
+    # token limit. Shorter chunks must recover, and the speech after it stay.
+    loop = json.loads(run("--stdin", "--timestamps", "--silent", "--language", "it", "-P", "1",
+                          data=pcm[38400:54400]*68 + bytes(32000) + pcm))
+    assert "bambini" in loop["text"] and "estorsione" in loop["text"]
+    assert all(x[2] <= y[1] for x, y in zip(loop["words"], loop["words"][1:]))
+
     # Within one encoder window the large model can suppress identical
     # repeats. Force exact cuts here to test independent decoder resets.
     repeated = json.loads(run("--stdin", "--json", "--silent", "--language", "it",

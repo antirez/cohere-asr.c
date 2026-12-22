@@ -408,8 +408,10 @@ static int finish(cohere_ctx *m, const cohere_options *opts, int lang, chunk *c,
         local.userdata = c;
         if (!align_words(m, &local, out.text, pieces, npieces, lang, c->count / 160,
                          (double)c->start / RATE) ||
-            c->failed)
+            c->failed) {
+            fprintf(stderr, "Cannot align transcript to available frames\n");
             goto fail;
+        }
     }
     c->text = out.text;
     c->done = 1;
@@ -590,7 +592,8 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
         if (!buffer) goto fail;
         pcm = buffer;
     }
-    size_t processed = 0;
+    size_t processed = 0, retry_end = 0;
+    int shorter = 0;
     while (n || !eof) {
         /* Look ahead one sample so the last chunk is not cut needlessly. */
         while (!eof && n <= (size_t)limit) {
@@ -602,7 +605,9 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
             st.audio_sec += (double)got / RATE;
         }
         if (!n) break;
-        int count = n > (size_t)limit ? quiet_cut(pcm, limit, window) : (int)n;
+        int most = processed < retry_end ? shorter : limit;
+        int count =
+            n > (size_t)most ? quiet_cut(pcm, most, window < most / 2 ? window : most / 2) : (int)n;
         int sound = 0;
         for (int i = 0; i < count; i++)
             if (pcm[i] != 0) {
@@ -630,17 +635,32 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
                 pieces[npieces++] = (id >= 255 && id <= 510) ? -1 - end : end;
                 st.tokens++;
             }
-            if (id != 3) {
-                fprintf(stderr, "Decoder reached the 512-token limit. Try a shorter segment.\n");
+            const char *error = NULL;
+            if (id != 3)
+                error = "Decoder reached the 512-token limit. Try a shorter segment.\n";
+            else if (out.have && !append(&out, "�"))
+                goto fail;
+            else if (opts->word && !align_words(m, opts, out.text + start, pieces, npieces, lang,
+                                                count / 160, (double)processed / RATE))
+                error = "Cannot align transcript to available frames\n";
+            out.have = 0;
+            st.decode_ms += now_ms() - mid;
+            if (error && !opts->emit && count >= 2 * RATE) {
+                /* The decoder is looping. Drop its text and decode this audio
+                 * again in about two halves, or shorter if they loop as well.
+                 * Text already passed to emit() cannot be taken back. */
+                out.text[out.len = start] = 0;
+                st.tokens -= npieces;
+                st.segments--;
+                if (processed >= retry_end) retry_end = processed + count;
+                shorter = count / 8 * 5;
+                continue;
+            }
+            if (error) {
+                fputs(error, stderr);
                 goto fail;
             }
-            if (out.have && !append(&out, "�")) goto fail;
-            out.have = 0;
             if (lang == 21 && out.len > start) out.space = !mostly_cjk(out.text + start);
-            if (opts->word && !align_words(m, opts, out.text + start, pieces, npieces, lang,
-                                           count / 160, (double)processed / RATE))
-                goto fail;
-            st.decode_ms += now_ms() - mid;
         }
         processed += count;
         n -= count;

@@ -147,8 +147,12 @@ The model is bidirectional, so the first tokens arrive after the initial
 chunk fills. There is no revision of earlier output. Cuts inside words can
 affect recognition, and the 2B model can collapse identical repeated
 sentences in the same window. Smaller chunks can help with repetition.
-The decoder enforces the released 512-token generation limit and reports
-an error on exhaustion.
+The decoder enforces the released 512-token generation limit. A chunk that
+reaches it, usually because the decoder loops, is decoded again in about two
+halves, or shorter down to 2 seconds. The same happens when its text is too
+long to align. This needs text that has not been emitted yet (`--silent`,
+`--json` or no `emit` callback) and chunks decoded one at a time. Otherwise
+it is an error.
 
 ### C library
 
