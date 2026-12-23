@@ -343,6 +343,5 @@ int align_words(cohere_ctx *m, const cohere_options *opts, const char *text, con
 fail:
     for (int i = 0; i < nw; i++) free(words[i].name);
     free(copy);
-    fprintf(stderr, "Cannot align transcript to available frames\n");
     return 0;
 }
