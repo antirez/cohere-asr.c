@@ -193,10 +193,12 @@ typedef struct {
     int start, end;
 } word;
 
+enum { STEP = 8, RADIUS = 48, MIN_DURATION = 6 };
+
 /* Every path emits exactly one label (or blank) per frame, so the common
  * log-softmax denominator cancels. Store only a two-bit transition per
  * state in a byte, and keep two rows of scores. */
-static int anchors(timing *h, const int *ids, int count, int frames, word *words, int nw) {
+static int anchors(timing *h, const int *ids, int count, int frames, int *start, int *stop) {
     int needed = count;
     for (int i = 1; i < count; i++) needed += ids[i] == ids[i - 1];
     int split = needed > frames ? 2 : 1, time = frames * split;
@@ -220,29 +222,33 @@ static int anchors(timing *h, const int *ids, int count, int frames, word *words
     float *end = table[time % 2];
     int state = states - 1;
     if (end[state - 1] > end[state]) state--;
-    int start[MAX_LABELS] = {0}, stop[MAX_LABELS] = {0};
     for (int t = time - 1; t >= 0; t--) {
         if (state % 2) {
             int i = state / 2;
-            start[i] = t * (8 / split);
-            if (!stop[i]) stop[i] = (t + 1) * (8 / split);
+            start[i] = t * (STEP / split);
+            if (!stop[i]) stop[i] = (t + 1) * (STEP / split);
         }
         state -= path[t * states + state];
     }
     free(path);
-    for (int i = 0; i < nw; i++) {
-        words[i].start = start[words[i].first];
-        words[i].end = stop[words[i].last];
-    }
-    return 1;
+    return split;
+}
+
+static double boundary_logit(const timing *h, int frames, int t, int end) {
+    int pos = t == frames ? frames - 1 : t;
+    return h->boundaries[pos * 32 + end] + h->out_bias[end];
+}
+
+static double boundary_score(double prev, double logit, int distance) {
+    return prev - log1p(exp(-logit)) - .05 * distance;
 }
 
 /* Constrained maximum-score boundary path. A running maximum gives linear
  * work in the 97-position search window, including the minimum duration. */
-static void refine(timing *h, int frames, word *words, int nw) {
-    enum { RADIUS = 48, RANGE = 2 * RADIUS + 1 };
+static int refine(timing *h, int frames, word *words, int nw) {
+    enum { RANGE = 2 * RADIUS + 1 };
     int *trace = malloc((size_t)2 * nw * RANGE * sizeof(int));
-    if (!trace) return;
+    if (!trace) return 0;
     double scores[2][RANGE];
     int low[2 * MAX_LABELS], last = -1, winning = -1;
     for (int i = 0; i < 2 * nw; i++) {
@@ -254,7 +260,7 @@ static void refine(timing *h, int frames, word *words, int nw) {
         int at = -1, j = i ? low[i - 1] : 0;
         for (int t = left; t <= right; t++) {
             if (i) {
-                for (; j <= last && j <= t - (i % 2 ? 6 : 0); j++) {
+                for (; j <= last && j <= t - (i % 2 ? MIN_DURATION : 0); j++) {
                     double v = scores[(i - 1) % 2][j - low[i - 1]];
                     if (v >= best) {
                         best = v;
@@ -262,9 +268,8 @@ static void refine(timing *h, int frames, word *words, int nw) {
                     }
                 }
             }
-            int pos = t == frames ? frames - 1 : t;
-            double logit = h->boundaries[pos * 32 + i % 2] + h->out_bias[i % 2];
-            double val = best - log1p(exp(-logit)) - .05 * abs(t - anchor);
+            double logit = boundary_logit(h, frames, t, i % 2);
+            double val = boundary_score(best, logit, abs(t - anchor));
             scores[i % 2][t - left] = val;
             trace[i * RANGE + t - left] = at;
             if (val > top) {
@@ -274,7 +279,7 @@ static void refine(timing *h, int frames, word *words, int nw) {
         }
         if (!isfinite(top)) {
             free(trace);
-            return;
+            return 0;
         }
         last = right;
     }
@@ -286,7 +291,86 @@ static void refine(timing *h, int frames, word *words, int nw) {
         winning = trace[i * RANGE + winning - low[i]];
     }
     free(trace);
+    return 1;
 }
+
+/* Count labels that beat blank. The earliest first label and latest last
+ * label must leave room for all intervening labels to bracket a word. */
+static int support(const timing *h, const int *ids, int n, int from, int to, int *bracketed) {
+    int count = 0, first = to / STEP, last = -1;
+    for (int i = 0; i < n; i++) {
+        int id = ids[i], seen = 0;
+        for (int t = from / STEP; t < to / STEP; t++) {
+            const float *row = h->scores + t * CTC_PAD;
+            if (row[id] + h->ctc_bias[id] > row[BLANK] + h->ctc_bias[BLANK]) {
+                seen = 1;
+                if (i == 0) first = t;
+                if (i != n - 1) break;
+                last = t;
+            }
+        }
+        count += seen;
+    }
+    *bracketed = last - first + 1 >= n;
+    return count;
+}
+
+/* Omitted speech can take some labels of a word across a pause. Only
+ * reconsider a single gap that the two refinement windows cannot bridge. */
+static void correct_gap(const timing *h, int frames, const int *ids, const int *start,
+                        const int *stop, word *w) {
+    int first = w->first, last = w->last, gap = 0;
+    for (int i = first + 1; i <= last; i++) {
+        if (start[i] - stop[i - 1] <= 2 * RADIUS) continue;
+        if (gap) return;
+        gap = i;
+    }
+    if (!gap) return;
+
+    /* Compare the same labels on both sides. A repeated label could
+     * count the same acoustic evidence twice. */
+    for (int i = first; i <= last; i++)
+        for (int j = first; j < i; j++)
+            if (ids[i] == ids[j]) return;
+
+    int n = last - first + 1, left_edges, right_edges;
+    int left = support(h, ids + first, n, start[first], stop[gap - 1] + RADIUS, &left_edges);
+    int right = support(h, ids + first, n, start[gap] - RADIUS, stop[last], &right_edges);
+    if (left == right && left_edges == right_edges) return;
+    int end = left == right ? left_edges : left > right;
+
+    /* A lone label can be part of a word interrupted by a pause. Require
+     * both endpoints on the chosen side in that case or if it is short. */
+    int span = end ? stop[gap - 1] - start[first] : stop[last] - start[gap];
+    if ((gap == first + 1 || gap == last || span < STEP * n) && !(end ? left_edges : right_edges))
+        return;
+
+    /* Reserve a CTC frame per displaced label, keeping the windows apart. */
+    int extra = STEP * (end ? last - gap + 1 : gap - first);
+    if (start[gap] - stop[gap - 1] - extra <= 2 * RADIUS) return;
+
+    /* Require the boundary head to agree. Moving only inward after
+     * refinement preserves both neighbors and the opposite boundary. */
+    int *edge = end ? &w->end : &w->start;
+    int old = end ? stop[last] : start[first];
+    double logit = boundary_logit(h, frames, *edge, end);
+    if (logit >= 0) return;
+    double best = boundary_score(0, logit, abs(*edge - old));
+    int anchor = end ? stop[gap - 1] + extra : start[gap] - extra;
+    int lo = w->start + (end ? MIN_DURATION : 1);
+    int hi = w->end - (end ? 1 : MIN_DURATION);
+    int at = *edge;
+    for (int t = anchor - RADIUS; t <= anchor + RADIUS; t++) {
+        if (t < lo || t > hi) continue;
+        double value = boundary_score(0, boundary_logit(h, frames, t, end), abs(t - anchor));
+        if (value > best) {
+            best = value;
+            at = t;
+        }
+    }
+    if (boundary_logit(h, frames, at, end) > 0) *edge = at;
+}
+
 int align_words(cohere_ctx *m, const cohere_options *opts, const char *text, const int *pieces,
                 int npieces, int lang, int frames, double offset) {
     if (!*text) return 1;
@@ -329,10 +413,17 @@ int align_words(cohere_ctx *m, const cohere_options *opts, const char *text, con
         pos = end;
     }
     if (n) {
-        if (!anchors(m->times, ids, n, (frames + 7) / 8, words, nw)) goto fail;
-        refine(m->times, frames, words, nw);
+        int start[MAX_LABELS] = {0}, stop[MAX_LABELS] = {0};
+        int split = anchors(m->times, ids, n, (frames + STEP - 1) / STEP, start, stop);
+        if (!split) goto fail;
+        for (int i = 0; i < nw; i++) {
+            words[i].start = start[words[i].first];
+            words[i].end = stop[words[i].last];
+        }
+        int check_gaps = refine(m->times, frames, words, nw) && split == 1;
         for (int i = 0; i < nw; i++) {
             word w = words[i];
+            if (check_gaps) correct_gap(m->times, frames, ids, start, stop, &w);
             opts->word(w.name, offset + w.start * .01, offset + fmin(w.end, frames) * .01,
                        opts->userdata);
         }

@@ -101,6 +101,15 @@ def main():
     assert all(x[2] <= y[1] for x, y in zip(words, words[1:]))
     assert next(t for w, t, _ in words if w.lower() == "bambini") >= 32
 
+    # A partial "Viajantes" before the pause must not take the start
+    # of the complete word, spoken 1.42 s into the clip played at 4 s.
+    with wave.open(str(base / "audio/pt_br-1829__row_000739.wav")) as f:
+        pt = f.readframes(84800)
+    prefix = pt[:26560*2].ljust(4*32000, b"\0")
+    timed = json.loads(run("--stdin", "--timestamps", "--silent", "--language", "pt",
+                           data=prefix + pt))
+    assert any(w.lower() == "viajantes" and 5.2 < t < 5.7 for w, t, _ in timed["words"])
+
     # Within one encoder window the large model can suppress identical
     # repeats. Force exact cuts here to test independent decoder resets.
     repeated = json.loads(run("--stdin", "--json", "--silent", "--language", "it",
