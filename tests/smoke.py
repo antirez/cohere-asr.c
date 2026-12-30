@@ -19,7 +19,7 @@ def main():
     parser.add_argument("--check-graphs", action="store_true",
                         help="compare CUDA/HIP decoder replay with eager execution")
     parser.add_argument("--check-parallel", action="store_true",
-                        help="exercise CUDA with up to 64 simultaneous chunks")
+                        help="exercise up to 64 chunks on CUDA or with Metal beam search")
     parser.add_argument("--check-beam", action="store_true",
                         help="exercise offline beam search and chunk resets")
     args = parser.parse_args()
@@ -174,11 +174,14 @@ def main():
             stream = cmd + ["--language", "it", "-S", "4", "-W", "0.1", "--stream"]
             for extra in (["-i", path], ["-i", path, "-P", "2"], ["--batch", "-P", "2"]):
                 request = f"it\tverbatim\t{path}\n".encode() if "--batch" in extra else None
-                rx, tx = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                # macOS lacks Unix SOCK_SEQPACKET. Datagrams preserve each
+                # write too, but need an explicit end marker after the child exits.
+                rx, tx = socket.socketpair(type=socket.SOCK_DGRAM)
                 with rx, tx:
+                    rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 128 * 1024)
                     subprocess.run(stream + extra, input=request, stdout=tx, stderr=subprocess.PIPE,
                                    timeout=90, check=True)
-                    tx.close()
+                    tx.send(b"")
                     first = rx.recv(4096)
                     rest = b"".join(iter(lambda: rx.recv(4096), b""))
                 assert 0 < len(first) < len(one["text"].encode())
