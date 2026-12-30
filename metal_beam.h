@@ -8,4 +8,3 @@ typedef struct {
     int id[5];
     float logit[5], sum;
 } BeamResult;
-enum { BEAM_HEADS = NUM_OPS, BEAM_ATTEND };

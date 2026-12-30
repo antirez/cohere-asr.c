@@ -28,6 +28,8 @@ enum pipeline {
     EMBED,
     STORE,
     TOP,
+    BEAM_HEADS,
+    BEAM_ATTEND,
     COUNT
 };
 @interface MetalState : NSObject {
@@ -81,11 +83,25 @@ device *dev_open(int threads) {
         NSArray *names = @[
             @"pointwise", @"head_norm", @"rms_norm", @"attend", @"select_token", @"token_row",
             @"matrix_vector", @"pack_rows", @"matmul", @"group_norm", @"beam_linear", @"beam_embed",
-            @"beam_store", @"beam_top"
+            @"beam_store", @"beam_top", @"head_norm", @"attend"
         ];
         for (int i = 0; i < COUNT; i++) {
-            id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
-            if (!fn) return NULL;
+            /* Specialize away the extra buffer and cache indirection for
+             * the encoder, prompt and greedy decoder. */
+            bool beam = i == BEAM_HEADS || i == BEAM_ATTEND;
+            id<MTLFunction> fn;
+            if (beam || i == HEADS || i == ATTEND) {
+                MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+                [values setConstantValue:&beam type:MTLDataTypeBool atIndex:0];
+                fn = [lib newFunctionWithName:names[i] constantValues:values error:&err];
+            } else {
+                fn = [lib newFunctionWithName:names[i]];
+            }
+            if (!fn) {
+                fprintf(stderr, "Metal function %s unavailable: %s\n", [names[i] UTF8String],
+                        err ? err.localizedDescription.UTF8String : "missing shader");
+                return NULL;
+            }
             s->pipelines[i] = [s->gpu newComputePipelineStateWithFunction:fn error:&err];
             if (!s->pipelines[i] || s->pipelines[i].threadExecutionWidth != 32 ||
                 s->pipelines[i].maxTotalThreadsPerThreadgroup < 256) {
@@ -191,10 +207,7 @@ static void dispatch(device *d, enum pipeline op, buf y, buf a, buf b, buf c, Pa
     [enc setBuffer:buffer(b ? b : a) offset:0 atIndex:2];
     [enc setBuffer:buffer(c ? c : a) offset:0 atIndex:3];
     [enc setBytes:&params length:sizeof params atIndex:4];
-    if (op == HEADS || op == ATTEND)
-        [enc setBuffer:params.op == BEAM_HEADS || params.op == BEAM_ATTEND ? s->rows : buffer(a)
-                offset:0
-               atIndex:5];
+    if (op == BEAM_HEADS || op == BEAM_ATTEND) [enc setBuffer:s->rows offset:0 atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(nx, ny, 1)
         threadsPerThreadgroup:MTLSizeMake(op == GEMM || op == PROJECT ? 128 : 256, 1, 1)];
 }
@@ -391,12 +404,11 @@ static int beam_step(cohere_ctx *m, const beam_input *in, int active, beam_choic
         project(d, m->q, m->z, a->q, n, DEC, DEC, 0);
         project(d, m->k, m->z, a->k, n, KV, DEC, 0);
         project(d, m->val, m->z, a->v, n, KV, DEC, 0);
-        dispatch(d, HEADS, m->q, m->q, a->qn, NULL, (Params){n * 8, 128, 8, 0, BEAM_HEADS}, n, 1);
-        dispatch(d, HEADS, key, m->k, a->kn, NULL, (Params){n * 4, 128, 4, 0, BEAM_HEADS},
-                 (n + 1) / 2, 1);
-        dispatch(d, STORE, value, m->val, rows, NULL, (Params){0}, n * KV / 256, 1);
-        dispatch(d, ATTEND, m->att, m->q, key, value, (Params){n, 0, 128, 4, BEAM_ATTEND}, n * 8,
+        dispatch(d, BEAM_HEADS, m->q, m->q, a->qn, NULL, (Params){n * 8, 128, 8, 0, 0}, n, 1);
+        dispatch(d, BEAM_HEADS, key, m->k, a->kn, NULL, (Params){n * 4, 128, 4, 0, 0}, (n + 1) / 2,
                  1);
+        dispatch(d, STORE, value, m->val, rows, NULL, (Params){0}, n * KV / 256, 1);
+        dispatch(d, BEAM_ATTEND, m->att, m->q, key, value, (Params){n, 0, 128, 4, 0}, n * 8, 1);
         project(d, m->x, m->att, a->out.w, n, DEC, DEC, 1);
 
         a = &l->cross;
@@ -405,8 +417,7 @@ static int beam_step(cohere_ctx *m, const beam_input *in, int active, beam_choic
         launch(d, NORM, m->z, m->x, a->norm, NULL, n, DEC, 0, 0);
         project(d, m->q, m->z, a->q, n, DEC, DEC, 0);
         launch(d, HEAD_NORM, m->q, m->q, a->qn, NULL, n * 8, 128, 0, 0);
-        dispatch(d, ATTEND, m->att, m->q, key, value, (Params){n, 0, 128, 8, BEAM_ATTEND}, n * 8,
-                 1);
+        dispatch(d, BEAM_ATTEND, m->att, m->q, key, value, (Params){n, 0, 128, 8, 0}, n * 8, 1);
         project(d, m->x, m->att, a->out.w, n, DEC, DEC, 1);
 
         launch(d, NORM, m->z, m->x, l->ff.norm, NULL, n, DEC, 0, 0);

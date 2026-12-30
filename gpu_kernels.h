@@ -13,7 +13,8 @@ using namespace metal;
     , uint i [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]],               \
         uint block [[threadgroup_position_in_grid]]
 #define INDEX
-#define BEAM_ARGS , ARG(const BeamRow, rows, 5)
+constant bool beam [[function_constant(0)]];
+#define BEAM_ARGS , device const BeamRow *rows [[buffer(5), function_constant(beam)]]
 #define PARAMS constant Params &s [[buffer(4)]]
 #define ARG(T, x, id) device T *x [[buffer(id)]]
 #define RSQRT rsqrt
@@ -166,7 +167,7 @@ KERNEL void head_norm(FLOAT_ARGS BEAM_ARGS) {
     }
     int halfdim = dim / 2, dest = (heads == 4 ? pos * heads : 0) + row;
 #ifdef __METAL_VERSION__
-    if (s.op == BEAM_HEADS) {
+    if (beam) {
         device const BeamRow &item = rows[row / heads];
         /* The shared RoPE loop adds the query row to the base position. */
         pos = item.pos - row / heads;
@@ -215,7 +216,7 @@ KERNEL void attend(FLOAT_ARGS BEAM_ARGS) {
     int stride = kvheads * dim;
 #ifdef __METAL_VERSION__
     device const int *offset = nullptr;
-    if (s.op == BEAM_ATTEND) {
+    if (beam) {
         device const BeamRow &item = rows[block / 8];
         keys = kvheads == 4 ? item.pos + 1 : item.frames;
         if (kvheads == 4)
