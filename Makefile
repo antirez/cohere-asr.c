@@ -42,7 +42,7 @@ build/rocm.o: gpu.cu gpu_kernels.h gpu_parallel.h $(HEADERS) | build
 	$(HIPCC) $(HIP_FLAGS) -std=c++17 -O3 --offload-arch=$(GPU_ARCH) -x hip -c $< -o $@
 cohere_asr_rocm: $(CLI) build/rocm.o
 	$(HIPCC) $^ -lrocblas -o $@
-build/shaders.h: ops.h gpu_kernels.h shaders.metal | build
+build/shaders.h: ops.h metal_beam.h gpu_kernels.h shaders.metal | build
 	cat $^ | xxd -i > $@
 build/metal.o: metal.m build/shaders.h $(HEADERS) | build
 	$(CC) -O3 -Wall -Wextra -fobjc-arc -c $< -o $@
@@ -64,13 +64,19 @@ test: test-blas
 test-blas: cohere_asr build/api-blas test-beam
 test-cuda: cohere_asr_cuda build/api-cuda test-beam
 test-rocm: cohere_asr_rocm build/api-rocm test-beam
-test-metal: cohere_asr_metal build/api-metal test-beam
+test-metal: cohere_asr_metal build/api-metal test-beam test-metal-beam
 test-cuda test-rocm: SMOKE_FLAGS = --check-graphs
-test-cuda: SMOKE_FLAGS += --check-beam
+test-cuda test-metal: SMOKE_FLAGS += --check-beam
 test-blas test-cuda test-rocm test-metal:
 	./build/api-$(patsubst test-%,%,$@) "$(MODEL_DIR)" "$(MODEL_DIR)/tests/audio/it_it-1694__row_000233.wav"
 	$(PYTHON) tests/smoke.py ./$< "$(MODEL_DIR)" $(SMOKE_FLAGS)
 	$(PYTHON) tests/regression.py ./$< "$(MODEL_DIR)" --timestamps
+
+.PHONY: test-metal-beam
+test-metal-beam: build/test-metal-beam
+	./build/test-metal-beam
+build/test-metal-beam: tests/metal_beam.c build/metal.o $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -I. $< build/metal.o -framework Foundation -framework Metal -o $@
 
 test-beam: build/test-beam
 	./build/test-beam

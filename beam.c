@@ -4,7 +4,7 @@
 const char *beam_error(const cohere_options *opts, int stream) {
     if (!opts->beam_size || opts->beam_size == 1) return NULL;
     if (opts->beam_size != BEAM_SIZE) return "Unsupported beam size";
-    if (!dev_beam.prompt) return "Beam search requires CUDA";
+    if (!dev_beam.prompt) return "Beam search requires CUDA or Metal";
     if (stream) return "Beam search is unavailable with --stream";
     if (opts->parallel < 0 || opts->parallel > MAX_SLOTS) return "Invalid parallel chunk count";
     return NULL;

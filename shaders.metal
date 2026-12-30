@@ -51,3 +51,92 @@ kernel void matmul(device float *out [[buffer(0)]],
             out[(row+i/16)*n+col+i%16]=tile[i];
     }
 }
+
+/* Each SIMD group computes two rows by four output channels. Neighboring
+ * threadgroups reuse the same weights across all active chunks. Keep
+ * activations in float, since matmul's half conversion can change a path. */
+kernel void beam_linear(ARG(float, y, 0), ARG(const float4, x, 1), ARG(const half4, w, 2),
+                        PARAMS, uint group [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
+    int tiles = (s.r + 1) / 2;
+    int col = (group / tiles * 4 + lane / 32) * 4, k = s.p / 4;
+    int first = (group % tiles) * 2;
+    float4 sums[2][4] = {};
+    for (int j = lane % 32; j < k; j += 32) {
+        float4 weight[4];
+        for (int c = 0; c < 4; c++) weight[c] = float4(w[(col + c) * k + j]);
+        for (int r = 0; r < 2; r++) {
+            float4 v = x[min(first + r, s.r - 1) * k + j];
+            for (int c = 0; c < 4; c++) sums[r][c] += weight[c] * v;
+        }
+    }
+    for (int r = 0; r < 2; r++) {
+        for (int c = 0; c < 4; c++) {
+            /* Match matrix_vector's scalar reduction on Apple GPUs. */
+#pragma clang fp reassociate(off)
+            float4 v = sums[r][c];
+            float z = simd_sum(v.w + v.z + v.y + v.x);
+            int i = (first + r) * s.n + col + c;
+            if (!(lane % 32) && first + r < s.r) y[i] = s.q ? y[i] + z : z;
+        }
+    }
+}
+
+kernel void beam_embed(ARG(float, y, 0), ARG(const half, table, 1), ARG(const BeamRow, rows, 2)
+                       GRID) {
+    y[i] = float(table[rows[i / 1024].token * 1024 + i % 1024]);
+}
+
+kernel void beam_store(ARG(float, y, 0), ARG(const float, x, 1), ARG(const BeamRow, rows, 2)
+                       GRID) {
+    device const BeamRow &row = rows[i / 512];
+    y[row.offset[row.pos] + i % 512] = x[i];
+}
+
+/* One group per vocabulary row. Only the lane holding the last winner
+ * needs to search its column again. Break ties by ascending token ID. */
+kernel void beam_top(ARG(BeamResult, out, 0), ARG(const float, a, 1), PARAMS GRID) {
+    threadgroup float values[8];
+    threadgroup int ids[8];
+    a += block * s.n;
+    int x = lane % 32, warp = lane / 32, best = -1, prev = -1;
+    float peak = 0, ceiling = 0, value = 0;
+    for (int r = 0; r < 5; r++) {
+        if (best == prev) {
+            best = s.n;
+            for (int j = lane; j < s.n; j += 256) {
+                float z = a[j];
+                if (r && (z > ceiling || (z == ceiling && j <= prev))) continue;
+                if (best == s.n || z > value) {
+                    best = j;
+                    value = z;
+                }
+            }
+        }
+        float v = simd_max(value);
+        int id = simd_min(value == v ? best : s.n);
+        if (!x) {
+            values[warp] = v;
+            ids[warp] = id;
+        }
+        SYNC;
+        v = simd_max(values[x % 8]);
+        prev = simd_min(values[x % 8] == v ? ids[x % 8] : s.n);
+        ceiling = v;
+        if (!r) peak = v;
+        if (!lane) {
+            out[block].id[r] = prev;
+            out[block].logit[r] = v;
+        }
+        SYNC;
+    }
+    float sum = 0;
+    for (int j = lane; j < s.n; j += 256) sum += exp(a[j] - peak);
+    sum = simd_sum(sum);
+    if (!x) values[warp] = sum;
+    SYNC;
+    if (!warp) {
+        sum = simd_sum(x < 8 ? values[x] : 0.f);
+        if (!x) out[block].sum = sum;
+    }
+}

@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--check-parallel", action="store_true",
                         help="exercise CUDA with up to 64 simultaneous chunks")
     parser.add_argument("--check-beam", action="store_true",
-                        help="exercise CUDA beam search and chunk resets")
+                        help="exercise offline beam search and chunk resets")
     args = parser.parse_args()
     base = args.model / "tests"
     samples = json.loads((base / "samples.json").read_text())["samples"]
@@ -95,7 +95,9 @@ def main():
 
             for width in ((1, 5) if args.check_beam else (1,)):
                 graph = decode("1", width)
-                assert len(graph) == 2*len(files) and graph == graph[::-1] == decode("0", width)
+                assert len(graph) == 2*len(files) and graph == graph[::-1]
+                if args.check_graphs:
+                    assert graph == decode("0", width)
 
     long_clip = json.loads(run("--stdin", "--timestamps", "--silent", "--language", "it",
                                data=lead + bytes(7*32000) + pcm))

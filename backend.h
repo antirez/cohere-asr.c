@@ -50,10 +50,9 @@ typedef struct {
 } beam_ops;
 extern const beam_ops dev_beam;
 
-/* Parallel decoding of the chunks of one recording (CUDA only). Each
- * decoder row has its own slot, position, token and audio length. Other
- * backends return 0 from dev_parallel() and never receive the calls below.
- * Otherwise it returns how many slots fit at this search width (1 to 16). rows_upload()
+/* dev_parallel() returns the default slot count for the search width,
+ * or zero when unsupported. Only CUDA uses the parallel greedy operations
+ * below. Each row has its own slot, position, token and audio length. rows_upload()
  * takes five arrays of ROWS_MAX: slot, position, token, frames, and the rows
  * whose logits rows_select() returns. */
 enum { ROWS_MAX = 1024 };

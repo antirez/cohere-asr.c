@@ -1,7 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#include "cohere_asr.h"
-#include "backend.h"
+#include "internal.h"
+#include "metal_beam.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -13,7 +13,23 @@ static const unsigned char shaders[] = {
 typedef struct {
     int n, p, q, r, op;
 } Params;
-enum pipeline { POINT, HEADS, RMS, ATTEND, SELECT, ROW, GEMV, PACK, GEMM, GROUP, COUNT };
+enum pipeline {
+    POINT,
+    HEADS,
+    RMS,
+    ATTEND,
+    SELECT,
+    ROW,
+    GEMV,
+    PACK,
+    GEMM,
+    GROUP,
+    PROJECT,
+    EMBED,
+    STORE,
+    TOP,
+    COUNT
+};
 @interface MetalState : NSObject {
   @public
     id<MTLDevice> gpu;
@@ -23,7 +39,10 @@ enum pipeline { POINT, HEADS, RMS, ATTEND, SELECT, ROW, GEMV, PACK, GEMM, GROUP,
     id<MTLComputePipelineState> pipelines[COUNT];
     NSMutableArray<id<MTLBuffer>> *owned;
     id<MTLBuffer> scratch, token;
-    BOOL failed;
+    id<MTLBuffer> keys[8], values[8], audioKeys[8], audioValues[8];
+    id<MTLBuffer> rows, previous, results;
+    int first[MAX_SLOTS], slots;
+    BOOL parallel, failed;
 }
 @end
 @implementation MetalState
@@ -61,7 +80,8 @@ device *dev_open(int threads) {
         }
         NSArray *names = @[
             @"pointwise", @"head_norm", @"rms_norm", @"attend", @"select_token", @"token_row",
-            @"matrix_vector", @"pack_rows", @"matmul", @"group_norm"
+            @"matrix_vector", @"pack_rows", @"matmul", @"group_norm", @"beam_linear", @"beam_embed",
+            @"beam_store", @"beam_top"
         ];
         for (int i = 0; i < COUNT; i++) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
@@ -171,8 +191,12 @@ static void dispatch(device *d, enum pipeline op, buf y, buf a, buf b, buf c, Pa
     [enc setBuffer:buffer(b ? b : a) offset:0 atIndex:2];
     [enc setBuffer:buffer(c ? c : a) offset:0 atIndex:3];
     [enc setBytes:&params length:sizeof params atIndex:4];
+    if (op == HEADS || op == ATTEND)
+        [enc setBuffer:params.op == BEAM_HEADS || params.op == BEAM_ATTEND ? s->rows : buffer(a)
+                offset:0
+               atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(nx, ny, 1)
-        threadsPerThreadgroup:MTLSizeMake(op == GEMM ? 128 : 256, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(op == GEMM || op == PROJECT ? 128 : 256, 1, 1)];
 }
 static int groups(int n) {
     return (n + 255) / 256;
@@ -228,19 +252,184 @@ int dev_commit(device *d) {
     (void)d;
     return 1;
 }
-/* Beam search, parallel decoding and attention_gemm() are CUDA only. */
-const beam_ops dev_beam = {0};
+enum { BEAM_KV = BEAM_SIZE * LIMIT * KV, BEAM_AUDIO = MAX_STEPS * DEC };
+_Static_assert(BEAM_SIZE == 5 && LIMIT == 512 && KV == 512 && DEC == 1024, "Metal beam layout");
+
 int dev_parallel(const cohere_ctx *m, int width) {
-    (void)m;
-    (void)width;
-    return 0;
+    if (width != BEAM_SIZE) return 0;
+    /* Leave at least half the remaining working set for other allocations.
+     * Already allocated slots can be reused even when the budget is tight. */
+    MetalState *s = state(m->dev);
+    size_t budget = s->gpu.recommendedMaxWorkingSetSize, used = s->gpu.currentAllocatedSize;
+    size_t bytes = 2 * (BEAM_KV + BEAM_AUDIO) * m->ndec * sizeof(float);
+    if (m->times) bytes += (MAX_STEPS * CTC_PAD + MAX_FRAMES * 32) * sizeof(float);
+    int fit = budget > used ? (int)((budget - used) / (2 * bytes)) : 1;
+    if (fit < s->slots) fit = s->slots;
+    return fit > 8 ? 8 : fit < 1 ? 1 : fit;
 }
+
+static id<MTLBuffer> shared(MetalState *s, size_t bytes) {
+    return [s->gpu newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+}
+
+/* Grow between recordings. One slot can read the original audio buffers.
+ * Keep these allocations outside owned so resizing releases the old cache. */
+static int beam_alloc(MetalState *s, int slots, int layers) {
+    s->parallel = slots > 1;
+    if (slots <= s->slots) return 1;
+    s->slots = 0;
+    int n = slots * BEAM_SIZE;
+    size_t logits = (size_t)n * VOCAB * sizeof(float);
+    if (logits > s->scratch.length) {
+        id<MTLBuffer> larger = [s->gpu newBufferWithLength:logits
+                                                   options:MTLResourceStorageModePrivate];
+        if (!larger) return 0;
+        s->scratch = larger;
+    }
+    s->rows = shared(s, n * sizeof(BeamRow));
+    s->previous = shared(s, n * sizeof(BeamRow));
+    s->results = shared(s, n * sizeof(BeamResult));
+    if (!s->rows || !s->previous || !s->results) return 0;
+    for (int i = 0; i < layers; i++) {
+        size_t bytes = slots * BEAM_KV * sizeof(float);
+        s->keys[i] = shared(s, bytes);
+        s->values[i] = shared(s, bytes);
+        if (!s->keys[i] || !s->values[i]) return 0;
+        if (slots > 1) {
+            bytes = slots * BEAM_AUDIO * sizeof(float);
+            s->audioKeys[i] = shared(s, bytes);
+            s->audioValues[i] = shared(s, bytes);
+            if (!s->audioKeys[i] || !s->audioValues[i]) return 0;
+        }
+    }
+    s->slots = slots;
+    return 1;
+}
+
+static int beam_select(device *d, buf logits, int n, beam_choices *out) {
+    MetalState *s = state(d);
+    dispatch(d, TOP, (__bridge buf)s->results, logits, NULL, NULL, (Params){.n = VOCAB}, n, 1);
+    if (!dev_sync(d)) return 0;
+    const BeamResult *r = s->results.contents;
+    for (int i = 0; i < n; i++) {
+        if (!(r[i].sum >= 1 && r[i].sum <= VOCAB)) return 0;
+        for (int j = 0; j < BEAM_SIZE; j++)
+            if ((unsigned)r[i].id[j] >= VOCAB) return 0;
+        out[i].sum = r[i].sum;
+        memcpy(out[i].id, r[i].id, sizeof r[i].id);
+        memcpy(out[i].logit, r[i].logit, sizeof r[i].logit);
+    }
+    return 1;
+}
+
+static int beam_prompt(cohere_ctx *m, int slots, const beam_input *in, beam_choices *out) {
+    MetalState *s = state(m->dev);
+    if (!beam_alloc(s, slots, m->ndec) || !beam_select(m->dev, m->logits, 1, out)) return 0;
+    /* Selection synchronized the prompt. No CPU/GPU overlap on these buffers. */
+    for (int i = 0; i < m->ndec; i++) {
+        dec_layer *l = m->dec + i;
+        int base = in->slot * BEAM_KV;
+        size_t bytes = PROMPT * KV * sizeof(float);
+        memcpy((float *)s->keys[i].contents + base, buffer(l->key).contents, bytes);
+        memcpy((float *)s->values[i].contents + base, buffer(l->value).contents, bytes);
+        if (s->parallel) {
+            base = in->slot * BEAM_AUDIO;
+            bytes = in->frames * DEC * sizeof(float);
+            memcpy((float *)s->audioKeys[i].contents + base, buffer(l->audio_key).contents, bytes);
+            memcpy((float *)s->audioValues[i].contents + base, buffer(l->audio_value).contents,
+                   bytes);
+        }
+    }
+    return 1;
+}
+
+/* Compact active rows without moving keys or values. Children can share a
+ * parent, so read offsets from the previous step until all rows are ready. */
+static void beam_rows(MetalState *s, const beam_input *in, int active) {
+    id<MTLBuffer> tmp = s->previous;
+    s->previous = s->rows;
+    s->rows = tmp;
+    BeamRow *row = s->rows.contents;
+    const BeamRow *old = s->previous.contents;
+    for (int i = 0; i < active; i++, in++) {
+        int base = in->slot * BEAM_KV, pos = in->pos;
+        int first = s->first[in->slot];
+        s->first[in->slot] = i * BEAM_SIZE;
+        for (int r = 0; r < BEAM_SIZE; r++, row++) {
+            row->token = in->token[r];
+            row->pos = pos;
+            row->frames = in->frames;
+            row->audio = in->slot * BEAM_AUDIO;
+            if (pos == PROMPT) {
+                for (int j = 0; j < PROMPT; j++) row->offset[j] = base + j * KV;
+            } else {
+                memcpy(row->offset, old[first + in->parent[r]].offset, pos * sizeof(int));
+            }
+            row->offset[pos] = base + (r * LIMIT + pos) * KV;
+        }
+    }
+}
+
+/* Four SIMD groups per threadgroup, each producing two rows by four columns. */
+static void project(device *d, buf y, buf x, buf w, int rows, int n, int k, int add) {
+    dispatch(d, PROJECT, y, x, w, NULL, (Params){n, k, add, rows, 0}, ((rows + 1) / 2) * (n / 16),
+             1);
+}
+
+static int beam_step(cohere_ctx *m, const beam_input *in, int active, beam_choices *out) {
+    device *d = m->dev;
+    MetalState *s = state(d);
+    beam_rows(s, in, active);
+    int n = active * BEAM_SIZE;
+    buf rows = (__bridge buf)s->rows;
+    dispatch(d, EMBED, m->x, m->embedding, rows, NULL, (Params){0}, n * DEC / 256, 1);
+    for (int i = 0; i < m->ndec; i++) {
+        dec_layer *l = m->dec + i;
+        buf key = (__bridge buf)s->keys[i], value = (__bridge buf)s->values[i];
+        attention *a = &l->self;
+        launch(d, NORM, m->z, m->x, a->norm, NULL, n, DEC, 0, 0);
+        project(d, m->q, m->z, a->q, n, DEC, DEC, 0);
+        project(d, m->k, m->z, a->k, n, KV, DEC, 0);
+        project(d, m->val, m->z, a->v, n, KV, DEC, 0);
+        dispatch(d, HEADS, m->q, m->q, a->qn, NULL, (Params){n * 8, 128, 8, 0, BEAM_HEADS}, n, 1);
+        dispatch(d, HEADS, key, m->k, a->kn, NULL, (Params){n * 4, 128, 4, 0, BEAM_HEADS},
+                 (n + 1) / 2, 1);
+        dispatch(d, STORE, value, m->val, rows, NULL, (Params){0}, n * KV / 256, 1);
+        dispatch(d, ATTEND, m->att, m->q, key, value, (Params){n, 0, 128, 4, BEAM_ATTEND}, n * 8,
+                 1);
+        project(d, m->x, m->att, a->out.w, n, DEC, DEC, 1);
+
+        a = &l->cross;
+        key = !s->parallel ? l->audio_key : (__bridge buf)s->audioKeys[i];
+        value = !s->parallel ? l->audio_value : (__bridge buf)s->audioValues[i];
+        launch(d, NORM, m->z, m->x, a->norm, NULL, n, DEC, 0, 0);
+        project(d, m->q, m->z, a->q, n, DEC, DEC, 0);
+        launch(d, HEAD_NORM, m->q, m->q, a->qn, NULL, n * 8, 128, 0, 0);
+        dispatch(d, ATTEND, m->att, m->q, key, value, (Params){n, 0, 128, 8, BEAM_ATTEND}, n * 8,
+                 1);
+        project(d, m->x, m->att, a->out.w, n, DEC, DEC, 1);
+
+        launch(d, NORM, m->z, m->x, l->ff.norm, NULL, n, DEC, 0, 0);
+        project(d, m->u, m->z, l->ff.gate.w, n, 3 * DEC, DEC, 0);
+        project(d, m->v, m->z, l->ff.up.w, n, 3 * DEC, DEC, 0);
+        launch(d, SILU_GATE, m->u, m->u, m->v, NULL, n * 3 * DEC, 0, 0, 0);
+        project(d, m->x, m->u, l->ff.down.w, n, DEC, 3 * DEC, 1);
+    }
+    launch(d, NORM, m->z, m->x, m->dec_norm, NULL, n, DEC, 0, 0);
+    buf logits = (__bridge buf)s->scratch;
+    project(d, logits, m->z, m->embedding, n, VOCAB, DEC, 0);
+    return beam_select(d, logits, n, out);
+}
+const beam_ops dev_beam = {beam_prompt, beam_step};
+
+/* Parallel greedy decoding and attention_gemm() are CUDA only. */
 int rows_upload(device *d, const int *rows) {
     (void)d;
     (void)rows;
     return 0;
 }
-void rows_launch(device *d, enum row_op op, buf y, buf a, buf b, buf c, int n, int p, int q, int r) {
+void rows_launch(device *d, enum row_op op, buf y, buf a, buf b, buf c, int n, int p, int q,
+                 int r) {
     (void)d, (void)op, (void)y, (void)a, (void)b, (void)c, (void)n, (void)p, (void)q, (void)r;
 }
 int rows_select(device *d, buf logits, int n, int *ids) {

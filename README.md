@@ -89,6 +89,7 @@ ffmpeg -v error -i note.ogg -f s16le -ar 16000 -ac 1 - | \
 
 # Try width-five beam search on an offline recording.
 ./cohere_asr_cuda -d cohere-transcribe-2.0-nano -i talk.wav --beam-size 5
+./cohere_asr_metal -d cohere-transcribe-2.0-nano -i talk.wav --beam-size 5 --timestamps
 
 # Transcribe a live 16 kHz mono s16le stream in short chunks.
 ./cohere_asr_cuda -d cohere-transcribe-2.0-nano --stdin --stream -S 5 < live.pcm
@@ -125,9 +126,9 @@ printf 'it\tverbatim\tfirst.wav\nauto\tclean\tsecond.wav\n' | \
 
 ### Beam search
 
-Greedy decoding is the default (`--beam-size 1`). On CUDA, `--beam-size 5`
-keeps five candidate transcripts per chunk. Candidates are ranked by the
-sum of token log probabilities, including the end token, with no length
+Greedy decoding is the default (`--beam-size 1`). On CUDA and Metal,
+`--beam-size 5` keeps five candidate transcripts per chunk. They are ranked by
+the sum of token log probabilities, including the end token, with no length
 penalty. A finished candidate keeps its score. Decoding stops when the
 best candidate has finished. Only the winning text is emitted and aligned.
 
@@ -135,7 +136,10 @@ Both models support beam search for files, offline stdin and batch requests,
 including `--timestamps`. Long recordings use parallel chunks by default.
 For example, `--beam-size 5 -P 4` decodes up to four chunks at a time,
 each with its own five candidates. Beam search is unavailable with `--stream`.
-See the [accuracy and timing measurements](BENCHMARKS.md#cuda-beam-search).
+Batch requests reuse the context and its cache. Each input line is processed
+and flushed separately, so a client can wait for a reply before sending more.
+See the [CUDA](BENCHMARKS.md#cuda-beam-search) and
+[Metal](BENCHMARKS.md#metal-beam-search) measurements.
 
 ### Long audio and streaming
 
@@ -145,13 +149,15 @@ the next chunk there. `-S` sets the maximum length from 1 to 35 seconds.
 `-W` sets the search interval in seconds, capped at half a chunk. A window
 below 0.2 seconds disables the search. Digital silence is skipped.
 
-On CUDA, both greedy and beam search can decode several chunks together.
+CUDA can decode several chunks together for both greedy and beam search.
+Metal does this for beam search.
 All cuts are found first, then each decoder step evaluates every running
 chunk, and a chunk that finishes is replaced by the next one. Text and word
 times are emitted in order once all earlier chunks are complete. `-P N`
-sets the number of chunks, up to 64. The default is up to 16, budgeting
-half of the free device memory. Greedy decoding uses about 45 MB of
-device memory per chunk for the 2B model.
+sets the number of chunks, up to 64. CUDA defaults to at most 16, budgeting
+half the free device memory. Metal defaults to at most eight, budgeting
+half the remaining recommended GPU working set. Greedy decoding on CUDA
+uses about 45 MB of device memory per chunk for the 2B model.
 With word timestamps each chunk also keeps about 27 MB of host memory for
 its alignment scores. `-P 1` decodes the chunks one at a time. `--stream`
 overrides `-P` for files, batch requests and stdin so text can be emitted
@@ -191,7 +197,7 @@ float samples to `cohere_transcribe` or supply a reader function to
 `cohere_transcribe_stream`. The latter uses the options' chunk length,
 so set `segment_sec` and `search_sec` explicitly for shorter live windows.
 Set `emit` for incremental text. Set `beam_size` to zero or one for greedy
-decoding. For offline CUDA beam search, set `beam_size = 5`. Leave
+decoding. For offline beam search on CUDA or Metal, set `beam_size = 5`. Leave
 `parallel` at zero for automatic scheduling or set it to 1 through 64.
 In this mode `emit` receives the winning text in chunk order.
 For word times, load with
@@ -216,11 +222,14 @@ Free returned strings and PCM with `free` and release the context with `cohere_f
   chunks enter with their prompt while others generate.
 * [beam.c](beam.c) prunes candidates independently for each chunk and
   traces the winning token sequence through parent indices.
-  [gpu_beam.h](gpu_beam.h) batches the five rows of each active chunk
-  into one decoder step. Rows in the same chunk share audio keys and
+  [CUDA](gpu_beam.h) and [Metal](metal.m) batch the five rows of each
+  active chunk into one decoder step. Rows in the same chunk share audio keys and
   values. Self-attention follows a table of cache offsets so siblings
   can share prefix entries without copying them. The GPU returns only
   the top five tokens per row and a normalizer over the full vocabulary.
+  Metal keeps the offset tables in shared memory and computes two rows by
+  four output channels per SIMD group with float activations. It uses
+  Metal.framework directly, with no MLX dependency.
 * [cpu.c](cpu.c) implements FP32 CPU execution. [gpu.cu](gpu.cu) uses
   cuBLAS, rocBLAS or RDNA 3 matrix instructions. [metal.m](metal.m)
   dispatches the embedded Metal [matrix kernels](shaders.metal). The
@@ -254,11 +263,13 @@ Test targets exercise the archive, CLI, malformed input, silence, resampling,
 multiple requests, live output before EOF and multi-chunk timestamps. CUDA
 and ROCm tests compare graph replay with the eager decoder across inputs
 from 20 ms to 35 seconds in varying order. `make test-beam` checks ranking
-and backtracking without a GPU or a checkpoint. `make test-cuda` also
-checks beam replay, switching decoders on one context and multi-chunk
-alignment. Combining `--check-parallel` and `--check-beam` exercises all
-64 slots and refills one. The regression test compares greedy output in both transcript
-modes for 28 public clips against the pinned model outputs.
+and backtracking without a GPU or a checkpoint. `make test-cuda` and
+`make test-metal` check switching decoders on one context and multi-chunk
+beam alignment. CUDA also checks beam replay. `make test-metal-beam`
+tests Metal selection and normalization without a checkpoint. Combining
+`--check-parallel` and `--check-beam` exercises all 64 slots and refills one.
+The regression test compares greedy output in both transcript modes for
+28 public clips against the pinned model outputs.
 Use `--max-cer 0` for strict character equality or `--out results.jsonl` to
 inspect individual comparisons. Run `python3 tests/bench.py --help` for
 repeatable latency measurements and comparison against a second binary.

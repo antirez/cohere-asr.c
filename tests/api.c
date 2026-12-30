@@ -66,10 +66,10 @@ int main(int argc, char **argv) {
     opts.emit = emit;
     opts.word = word;
     char *beam = cohere_transcribe(m, pcm, n, &opts, &stats);
-    if (!strcmp(cohere_backend(), "CUDA/cuBLAS")) {
+    if (!strcmp(cohere_backend(), "CUDA/cuBLAS") || !strcmp(cohere_backend(), "Metal")) {
         assert(beam && !strcmp(beam, t.text) && strstr(beam, "bambini"));
         assert(t.words > 10 && t.end <= stats.audio_sec && stats.tokens > 0);
-        /* Switch back to the original graph and reuse the beam graph. */
+        /* Switch back to greedy and reuse the beam cache. */
         opts = (cohere_options){.language = "Italian"};
         file = cohere_transcribe(m, pcm, n, &opts, NULL);
         assert(file && !strcmp(file, result));

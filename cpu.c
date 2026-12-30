@@ -169,7 +169,7 @@ int dev_commit(device *d) {
     (void)d;
     return 1;
 }
-/* Beam search, parallel decoding and attention_gemm() are CUDA only. */
+/* The CPU backend uses sequential greedy decoding and the ATTENTION operation. */
 const beam_ops dev_beam = {0};
 int dev_parallel(const cohere_ctx *m, int width) {
     (void)m;
