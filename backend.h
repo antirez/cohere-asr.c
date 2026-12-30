@@ -28,15 +28,37 @@ int top_token(device *d, buf logits);
 int dev_replay(device *d, int token, int pos, int frames);
 int dev_commit(device *d);
 
+/* A beam step extends each row from its parent's cache. The first step
+ * reads just the last prompt row. Return the best tokens in descending
+ * logit order (lower token ID first on ties) and the full softmax sum
+ * relative to the maximum. Backends without beam search leave both operations unset. */
+enum { BEAM_SIZE = 5 };
+typedef struct {
+    int slot, pos, frames, token[BEAM_SIZE], parent[BEAM_SIZE];
+} beam_input;
+typedef struct {
+    double sum;
+    int id[BEAM_SIZE];
+    float logit[BEAM_SIZE];
+} beam_choices;
+struct cohere_ctx;
+typedef struct {
+    /* Save one encoded chunk and its prompt in a slot. */
+    int (*prompt)(struct cohere_ctx *, int slots, const beam_input *, beam_choices *);
+    /* The output has BEAM_SIZE rows per active chunk, in input order. */
+    int (*step)(struct cohere_ctx *, const beam_input *, int active, beam_choices *);
+} beam_ops;
+extern const beam_ops dev_beam;
+
 /* Parallel decoding of the chunks of one recording (CUDA only). Each
  * decoder row has its own slot, position, token and audio length. Other
  * backends return 0 from dev_parallel() and never receive the calls below.
- * Otherwise it returns how many slots of slot_bytes fit (1 to 16). rows_upload()
+ * Otherwise it returns how many slots fit at this search width (1 to 16). rows_upload()
  * takes five arrays of ROWS_MAX: slot, position, token, frames, and the rows
  * whose logits rows_select() returns. */
 enum { ROWS_MAX = 1024 };
 enum row_op { ROW_EMBED, ROW_HEAD_NORM, ROW_CACHE, ROW_ATTENTION, ROW_GATHER };
-int dev_parallel(device *d, size_t slot_bytes);
+int dev_parallel(const struct cohere_ctx *m, int width);
 int rows_upload(device *d, const int *rows);
 void rows_launch(device *d, enum row_op op, buf y, buf a, buf b, buf c, int n, int p, int q, int r);
 int rows_select(device *d, buf logits, int n, int *ids);

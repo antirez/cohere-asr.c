@@ -19,6 +19,7 @@ typedef struct {
     void *userdata;
     cohere_word_callback word; /* requires cohere_load_timed(), times in seconds */
     int parallel;              /* chunks decoded together: 0 = backend default, 1 = one at a time */
+    int beam_size;             /* 0 or 1 = greedy, 5 = CUDA offline */
 } cohere_options;
 
 typedef struct {
@@ -38,7 +39,9 @@ const char *cohere_languages(void);
 int cohere_language_id(const char *name);
 
 /* Input is mono 16 kHz, nominal range [-1,1]. Free the returned text with
- * free(). Empty text is valid. Both opts and stats can be NULL. */
+ * free(). Empty text is valid. Both opts and stats can be NULL.
+ * Beam search emits the winning text for each chunk in order. It requires
+ * CUDA and is unavailable with cohere_transcribe_stream(). */
 char *cohere_transcribe(cohere_ctx *ctx, const float *pcm, size_t count, const cohere_options *opts,
                         cohere_stats *stats);
 /* The reader returns up to capacity mono 16 kHz samples, zero at EOF or
