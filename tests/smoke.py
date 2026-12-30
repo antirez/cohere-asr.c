@@ -133,6 +133,23 @@ def main():
         assert len(two["words"]) == 2*len(one["words"])
         assert two["words"][len(one["words"])][1] >= one["audio_s"] - .001
 
+        # Grow the cache, return to one chunk with different audio and
+        # language, then reuse both slots without reloading the model.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pair.wav"
+            with wave.open(str(path), "wb") as w:
+                w.setparams((1, 2, 16000, 0, "NONE", ""))
+                w.writeframes(arabic*2)
+            requests = f"it\tverbatim\t{clip}\nar\tverbatim\t{path}\n" * 2
+            lines = run("--batch", "--timestamps", "--silent", "--beam-size", "5",
+                        "-P", "2", "-S", str(len(arabic)/32000), "-W", "0.1",
+                        data=requests.encode())
+            first, pair, again, reused = map(json.loads, lines.splitlines())
+            assert first["segments"] == 1 and "bambini" in first["text"] and first["words"]
+            for key in ("text", "tokens", "segments", "words"):
+                assert first[key] == again[key]
+                assert pair[key] == reused[key] == two[key]
+
         # Unequal lengths, a silent chunk, slot reuse and an incomplete tail.
         # Compare tokens, output order and exact word times after compaction.
         audio = arabic[:8*32000] + bytes(4*32000) + arabic[8*32000:]
