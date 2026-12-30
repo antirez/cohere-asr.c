@@ -137,3 +137,143 @@ the two Qwen checkpoints under `models/` and the Italian FLEURS data
 ```sh
 python3 tests/italian.py ~/strix-asr
 ```
+
+## CUDA beam search
+
+These measurements used both pinned checkpoints on Modal with an NVIDIA
+RTX PRO 6000 Blackwell Server Edition, CUDA 12.9 and `CUDA_ARCH=sm_120`.
+All timings exclude model loading, audio conversion and word alignment.
+
+### Recognition accuracy
+
+Each [LibriSpeech](https://www.openslr.org/12/) test utterance was decoded
+separately in English, verbatim mode. Both decoders saw all 2,620 files in
+`test-clean` and 2,939 in `test-other`. The references contain 52,576 and
+52,343 words respectively. [The scorer](tests/librispeech.py) uses the
+same tokenizer as [the Italian comparison](tests/italian.py). It lowercases
+text, maps curly apostrophes to straight ones and extracts runs of word
+characters and apostrophes. Numbers are left as written. WER is the sum
+of per-utterance word edit distances divided by the total reference words.
+
+| Model | Split | Greedy WER (edits) | Beam 5 WER (edits) | Clips improved / worsened |
+| --- | --- | ---: | ---: | ---: |
+| 2B | test-clean | 1.691% (889) | 1.676% (881) | 13 / 8 |
+| 2B | test-other | 2.980% (1,560) | 2.959% (1,549) | 18 / 11 |
+| Nano | test-clean | 1.991% (1,047) | 1.959% (1,030) | 18 / 5 |
+| Nano | test-other | 3.762% (1,969) | 3.722% (1,948) | 34 / 21 |
+
+Beam search saved 19 word edits for 2B and 38 for Nano across 104,919
+reference words. These differences are small and specific to English
+read speech. Individual transcripts can get worse.
+
+For a multilingual check, we used all 9,911 test recordings from the
+[FLEURS revision](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/parquet-data)
+in the 14 locales covered by the checkpoint fixtures. Each recording
+was decoded in verbatim mode with its language specified. For character
+error rate (CER), compare the `transcription` field and the output after
+Unicode NFKC normalization and case folding, retaining only letters,
+marks and numbers. Sum edit distances within each language, divide by
+its reference character count and average the 14 rates equally.
+
+| Model | Greedy CER | Beam 5 CER | Languages improved / tied / worsened |
+| --- | ---: | ---: | ---: |
+| 2B | 2.168% | 2.142% | 9 / 1 / 4 |
+| Nano | 2.991% | 2.901% | 14 / 0 / 0 |
+
+Empty transcripts count as deletions. Nano produced four with greedy
+decoding and six with beam search. The two additional blanks were in
+Vietnamese. One other Vietnamese recording accounted for 486 of the
+853 net character edits saved by Nano. Omitting that recording changes
+its mean CER comparison to 2.952% versus 2.901%.
+
+### Resident inference time
+
+For short inputs, each run covers all 28 checkpoint recordings (488.4 s)
+using automatic language detection and verbatim transcription.
+[The benchmark](tests/bench.py)
+discards one warmup per clip, then sums the median times of five passes
+per clip. The table shows the median of three runs, rotating the order of
+`41d2e04`, greedy and beam search. Each model ran on a single GPU.
+
+| Model | Greedy on `41d2e04` | Greedy | Beam 5 | Beam overhead vs greedy |
+| --- | ---: | ---: | ---: | ---: |
+| 2B | 2,246.2 ms | 2,244.5 ms | 2,273.4 ms | +1.29% |
+| Nano | 1,254.1 ms | 1,253.6 ms | 1,271.1 ms | +1.39% |
+
+### Long recordings
+
+We joined the utterances from each LibriSpeech test chapter in reference
+order with no added silence. These 177 reconstructed recordings contain
+10.75 hours of speech. The default 35 s chunks and 5 s quiet-cut window
+produced 1,275 chunks, with up to 19 per recording. Each run warmed up on
+the longest chapter, then summed the wall times for all 177 recordings.
+The table gives the median of three runs, rotating the order of the three
+decoders on the same GPU for each model.
+
+| Model | Greedy | Beam 5 | Beam 5 `-P 1` | Beam speedup over `-P 1` |
+| --- | ---: | ---: | ---: | ---: |
+| 2B | 76.838 s | 79.076 s | 176.415 s | 2.23× |
+| Nano | 60.791 s | 61.755 s | 116.588 s | 1.89× |
+
+Parallel and single-chunk beam search returned identical text and token
+counts on every chapter. Parallel beam took 2.9% longer than greedy on 2B
+and 1.6% longer on Nano. Small timing differences vary between runs.
+
+For a case where all 16 slots stay busy until the last token, a single
+WAV repeated the 24.68 s fixture `ar_eg-1795__row_000336.wav` 16 times.
+Each copy fills one chunk with `--language ar -S 24.68 -W 0.1`. The
+table reports the median wall time for five requests after warmup.
+
+| Model | Greedy | Beam 5 | Beam 5 `-P 1` | Beam speedup over `-P 1` |
+| --- | ---: | ---: | ---: | ---: |
+| 2B | 628.7 ms | 708.1 ms | 2,122.5 ms | 3.00× |
+| Nano | 385.9 ms | 449.7 ms | 1,224.0 ms | 2.72× |
+
+Beam search evaluates up to five rows per active chunk. Its overhead
+depends on the GPU and how many chunks remain active at each step.
+
+### Reproducing the comparison
+
+Run `make cuda`, then `./download_model.py 2b --tests` and
+`./download_model.py nano --tests`. Extract the two
+[OpenSLR test archives](https://www.openslr.org/12/) under `results-local/`.
+With the `flac` command installed, run
+
+```sh
+for split in test-clean test-other; do
+    dir="results-local/LibriSpeech/$split"
+    find "$dir" -name '*.flac' -exec flac -d -s {} +
+    for model in cohere-transcribe-2.0 cohere-transcribe-2.0-nano; do
+        for width in 1 5; do
+            python3 tests/librispeech.py ./cohere_asr_cuda "$model" "$dir" \
+                --beam-size "$width" --out "results-local/$model-$split-$width.jsonl"
+        done
+    done
+done
+for width in 1 5; do
+    python3 tests/bench.py ./cohere_asr_cuda cohere-transcribe-2.0 \
+        cohere-transcribe-2.0-nano --beam-size "$width" --repeat 5 \
+        --languages ar de el en es fr it ja ko nl pl pt vi zh
+done
+```
+
+The chapter comparison rotates the three modes over three rounds. The
+scorer creates temporary WAVs (about 1.24 GB) and discards the warmup.
+Add `--out FILE` to save per-chapter JSON lines for a run.
+
+```sh
+score_librispeech_chapters() {
+    python3 tests/librispeech.py ./cohere_asr_cuda "$model" \
+        results-local/LibriSpeech/test-clean results-local/LibriSpeech/test-other \
+        --chapters "$@"
+}
+for model in cohere-transcribe-2.0 cohere-transcribe-2.0-nano; do
+    for mode in greedy beam sequential beam sequential greedy sequential greedy beam; do
+        case "$mode" in
+            greedy)     score_librispeech_chapters ;;
+            beam)       score_librispeech_chapters --beam-size 5 ;;
+            sequential) score_librispeech_chapters --beam-size 5 -P 1 ;;
+        esac
+    done
+done
+```

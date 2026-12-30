@@ -16,6 +16,8 @@ def measure(binary, model, args):
         sys.exit("No matching clips")
     command = [binary.resolve(), "-d", model, "--batch", "--silent",
                "--timestamps" if args.timestamps else "--json", "-t", str(args.threads)]
+    if args.beam_size:
+        command.extend(["--beam-size", str(args.beam_size)])
     requests = "".join(f"auto\tverbatim\t{p}\n" for p in clips) * (1 + args.repeat)
     result = subprocess.run(command, input=requests, text=True, stdout=subprocess.PIPE, check=True)
     records = [json.loads(s) for s in result.stdout.splitlines()]
@@ -43,6 +45,7 @@ def main():
     parser.add_argument("--languages", nargs="+", default=["it"])
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--timestamps", action="store_true")
+    parser.add_argument("--beam-size", type=int, choices=[1, 5])
     args = parser.parse_args()
     if not 1 <= args.threads <= 1024:
         parser.error("--threads must be between 1 and 1024")

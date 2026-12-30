@@ -87,6 +87,9 @@ ffmpeg -v error -i note.ogg -f s16le -ar 16000 -ac 1 - | \
 # Word timestamps and the model's clean transcription mode.
 ./cohere_asr_metal -d cohere-transcribe-2.0 -i talk.wav --clean --timestamps
 
+# Try width-five beam search on an offline recording.
+./cohere_asr_cuda -d cohere-transcribe-2.0-nano -i talk.wav --beam-size 5
+
 # Transcribe a live 16 kHz mono s16le stream in short chunks.
 ./cohere_asr_cuda -d cohere-transcribe-2.0-nano --stdin --stream -S 5 < live.pcm
 ```
@@ -99,7 +102,7 @@ ffmpeg -v error -i note.ogg -f s16le -ar 16000 -ac 1 - | \
 * `-i` accepts PCM16 WAV. Channels are averaged and audio is resampled to
   16 kHz. `--stdin` also accepts raw little-endian signed 16-bit mono at
   16 kHz. With `--stream --stdin`, WAV must already be mono at 16 kHz.
-* Text is flushed as the decoder generates complete UTF-8 fragments.
+* Greedy decoding flushes complete UTF-8 fragments as they are generated.
   Diagnostics and performance counters go to stderr. `--silent` buffers
   the final answer and suppresses routine diagnostics. `-t N` sets the
   CPU worker count, default 8. GPU builds ignore this option.
@@ -120,6 +123,20 @@ printf 'it\tverbatim\tfirst.wav\nauto\tclean\tsecond.wav\n' | \
     ./cohere_asr_rocm -d cohere-transcribe-2.0 --batch --json --silent
 ```
 
+### Beam search
+
+Greedy decoding is the default (`--beam-size 1`). On CUDA, `--beam-size 5`
+keeps five candidate transcripts per chunk. Candidates are ranked by the
+sum of token log probabilities, including the end token, with no length
+penalty. A finished candidate keeps its score. Decoding stops when the
+best candidate has finished. Only the winning text is emitted and aligned.
+
+Both models support beam search for files, offline stdin and batch requests,
+including `--timestamps`. Long recordings use parallel chunks by default.
+For example, `--beam-size 5 -P 4` decodes up to four chunks at a time,
+each with its own five candidates. Beam search is unavailable with `--stream`.
+See the [accuracy and timing measurements](BENCHMARKS.md#cuda-beam-search).
+
 ### Long audio and streaming
 
 The encoder processes up to 35 seconds at a time. For longer audio the
@@ -128,16 +145,24 @@ the next chunk there. `-S` sets the maximum length from 1 to 35 seconds.
 `-W` sets the search interval in seconds, capped at half a chunk. A window
 below 0.2 seconds disables the search. Digital silence is skipped.
 
-On CUDA, recordings longer than one chunk decode several chunks together.
+On CUDA, both greedy and beam search can decode several chunks together.
 All cuts are found first, then each decoder step evaluates every running
 chunk, and a chunk that finishes is replaced by the next one. Text and word
 times are emitted in order once all earlier chunks are complete. `-P N`
-sets the number of chunks, up to 64. The default is up to 16, limited to
-half of the free device memory, about 45 MB per chunk for the 2B model.
+sets the number of chunks, up to 64. The default is up to 16, budgeting
+half of the free device memory. Greedy decoding uses about 45 MB of
+device memory per chunk for the 2B model.
 With word timestamps each chunk also keeps about 27 MB of host memory for
 its alignment scores. `-P 1` decodes the chunks one at a time. `--stream`
 overrides `-P` for files, batch requests and stdin so text can be emitted
 as tokens are decoded.
+
+Beam search allocates its cache on first use and grows it as needed.
+One chunk uses about 80 MiB of extra device memory for 2B or 40 MiB for
+Nano. With multiple chunks the cache also holds their audio keys and
+values, bringing the cost to about 107 MiB per slot for 2B or 54 MiB
+for Nano. The context retains its largest cache for reuse. Use a smaller
+`-P` from the start to limit memory use.
 
 `--stream` defaults to 8-second chunks with a 1-second search window.
 Live stdin needs one sample of lookahead or EOF to close a chunk. Input
@@ -165,7 +190,11 @@ Load a context once with `cohere_load(dir, threads)`. Initialize
 float samples to `cohere_transcribe` or supply a reader function to
 `cohere_transcribe_stream`. The latter uses the options' chunk length,
 so set `segment_sec` and `search_sec` explicitly for shorter live windows.
-Set `emit` for incremental text. For word times, load with
+Set `emit` for incremental text. Set `beam_size` to zero or one for greedy
+decoding. For offline CUDA beam search, set `beam_size = 5`. Leave
+`parallel` at zero for automatic scheduling or set it to 1 through 64.
+In this mode `emit` receives the winning text in chunk order.
+For word times, load with
 `cohere_load_timed` and set `word`. Both callbacks receive `userdata`
 and transient strings valid during the call. Serialize requests per
 context. OpenBLAS thread selection is process-wide. Passing zero for
@@ -185,6 +214,13 @@ Free returned strings and PCM with `free` and release the context with `cohere_f
   computes logits only for the last prompt position. For parallel decoding
   each row of a step carries its own chunk, position and token, so new
   chunks enter with their prompt while others generate.
+* [beam.c](beam.c) prunes candidates independently for each chunk and
+  traces the winning token sequence through parent indices.
+  [gpu_beam.h](gpu_beam.h) batches the five rows of each active chunk
+  into one decoder step. Rows in the same chunk share audio keys and
+  values. Self-attention follows a table of cache offsets so siblings
+  can share prefix entries without copying them. The GPU returns only
+  the top five tokens per row and a normalizer over the full vocabulary.
 * [cpu.c](cpu.c) implements FP32 CPU execution. [gpu.cu](gpu.cu) uses
   cuBLAS, rocBLAS or RDNA 3 matrix instructions. [metal.m](metal.m)
   dispatches the embedded Metal [matrix kernels](shaders.metal). The
@@ -208,7 +244,7 @@ Free returned strings and PCM with `free` and release the context with `cohere_f
 ./download_model.py nano --tests
 make test                   # OpenBLAS
 make test-rocm              # or test-cuda, test-metal
-python3 tests/smoke.py ./cohere_asr_cuda cohere-transcribe-2.0-nano --check-parallel
+python3 tests/smoke.py ./cohere_asr_cuda cohere-transcribe-2.0-nano --check-parallel --check-beam
 ./download_model.py 2b --tests
 make test-rocm MODEL_DIR=cohere-transcribe-2.0
 python3 tests/regression.py ./cohere_asr_rocm cohere-transcribe-2.0 --languages it --timestamps
@@ -217,8 +253,12 @@ python3 tests/regression.py ./cohere_asr_rocm cohere-transcribe-2.0 --languages 
 Test targets exercise the archive, CLI, malformed input, silence, resampling,
 multiple requests, live output before EOF and multi-chunk timestamps. CUDA
 and ROCm tests compare graph replay with the eager decoder across inputs
-from 20 ms to 35 seconds in varying order. The tests then compare both modes
-for 28 public clips against the pinned model outputs.
+from 20 ms to 35 seconds in varying order. `make test-beam` checks ranking
+and backtracking without a GPU or a checkpoint. `make test-cuda` also
+checks beam replay, switching decoders on one context and multi-chunk
+alignment. Combining `--check-parallel` and `--check-beam` exercises all
+64 slots and refills one. The regression test compares greedy output in both transcript
+modes for 28 public clips against the pinned model outputs.
 Use `--max-cer 0` for strict character equality or `--out results.jsonl` to
 inspect individual comparisons. Run `python3 tests/bench.py --help` for
 repeatable latency measurements and comparison against a second binary.

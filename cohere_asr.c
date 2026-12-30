@@ -319,9 +319,6 @@ typedef struct {
     float *scores, *boundaries;
 } decoder_slot;
 
-static size_t slot_bytes(const cohere_ctx *m) {
-    return (size_t)m->ndec * (2 * LIMIT * KV + 2 * MAX_STEPS * DEC) * 4 + VOCAB * 4;
-}
 static int parallel_init(cohere_ctx *m, int slots) {
     if (m->slots) return 1;
     for (int i = 0; i < m->ndec; i++)
@@ -367,6 +364,65 @@ static int parallel_step(cohere_ctx *m, int rows, int selected, int *ids) {
     linear(d, m->slot_logits, m->z, m->embedding, selected, VOCAB, DEC);
     return rows_select(d, m->slot_logits, selected, ids);
 }
+static int greedy_batch(cohere_ctx *m, decoder_slot *slot, int slots, const int *prompt,
+                        int *rows) {
+    int ids[MAX_SLOTS], owner[MAX_SLOTS];
+    /* A new chunk enters with its prompt rows, a running one with its
+     * last token. Each needs the logits of its final row. */
+    int *rslot = rows, *rpos = rows + ROWS_MAX, *rtok = rows + 2 * ROWS_MAX,
+        *rframes = rows + 3 * ROWS_MAX, *rsel = rows + 4 * ROWS_MAX;
+    int nrows = 0, selected = 0;
+    for (int s = 0; s < slots; s++) {
+        if (slot[s].chunk < 0) continue;
+        int first = slot[s].pos, count = first ? 1 : PROMPT;
+        for (int j = 0; j < count; j++, nrows++) {
+            rslot[nrows] = s;
+            rpos[nrows] = first + j;
+            rtok[nrows] = first ? slot[s].last : prompt[j];
+            rframes[nrows] = slot[s].frames;
+        }
+        rsel[selected] = nrows - 1;
+        owner[selected++] = s;
+    }
+    if (!rows_upload(m->dev, rows) || !parallel_step(m, nrows, selected, ids)) return 0;
+    for (int k = 0; k < selected; k++) {
+        decoder_slot *s = slot + owner[k];
+        int id = ids[k], pos = s->pos ? s->pos : PROMPT - 1;
+        if (id < 0 || id >= VOCAB) return 0;
+        s->last = id;
+        if (id == EOS) continue;
+        if (pos == LIMIT - 2) {
+            fprintf(stderr, "Decoder reached the 512-token limit. Try a shorter segment.\n");
+            return 0;
+        }
+        s->ids[s->nids++] = id;
+        s->pos = pos + 1;
+    }
+    return 1;
+}
+
+/* The encoder and prompt ran together when each chunk entered its slot.
+ * Pack only running chunks. A fresh prompt already has its first choices. */
+static int beam_batch(cohere_ctx *m, decoder_slot *slot, int slots, beam_state *beam) {
+    beam_input input[MAX_SLOTS];
+    beam_choices out[MAX_SLOTS * BEAM_SIZE];
+    int n = 0;
+    for (int s = 0; s < slots; s++) {
+        if (slot[s].chunk >= 0 && beam[s].step) input[n++] = beam[s].path[beam[s].step];
+    }
+    if (n && !dev_beam.step(m, input, n, out)) return 0;
+    int row = 0;
+    for (int s = 0; s < slots; s++) {
+        if (slot[s].chunk < 0) continue;
+        const beam_choices *choices = beam[s].step ? out + BEAM_SIZE * row++ : &beam[s].first;
+        int len = beam_advance(beam + s, choices, slot[s].ids);
+        if (len < 0) return 0;
+        slot[s].last = len ? EOS : 0;
+        if (len) slot[s].nids = len - 1;
+    }
+    return 1;
+}
+
 static void keep_word(const char *word, double start, double end, void *arg) {
     chunk *c = arg;
     if (c->nwords == c->capacity) {
@@ -402,8 +458,11 @@ static int finish(cohere_ctx *m, const cohere_options *opts, int lang, chunk *c,
     }
     if (out.have && !append(&out, "�")) goto fail;
     if (opts->word) {
-        memcpy(m->times->scores, s->scores, (size_t)s->frames * CTC_PAD * sizeof(float));
-        memcpy(m->times->boundaries, s->boundaries, (size_t)(c->count / 160) * 32 * sizeof(float));
+        if (s->scores) {
+            memcpy(m->times->scores, s->scores, (size_t)s->frames * CTC_PAD * sizeof(float));
+            memcpy(m->times->boundaries, s->boundaries,
+                   (size_t)(c->count / 160) * 32 * sizeof(float));
+        }
         local.word = keep_word;
         local.userdata = c;
         if (!align_words(m, &local, out.text, pieces, npieces, lang, c->count / 160,
@@ -444,17 +503,21 @@ static int flush(const cohere_options *opts, int lang, output *out, chunk *chunk
 static char *run_parallel(cohere_ctx *m, const float *pcm, size_t n, const cohere_options *opts,
                           cohere_stats *stats, int lang, int limit, int window, int slots) {
     if (slots > MAX_SLOTS) slots = MAX_SLOTS;
-    if (!parallel_init(m, slots)) return NULL;
-    if (slots > m->slots) slots = m->slots;
+    int search = opts->beam_size == BEAM_SIZE;
+    if (!search) {
+        if (!parallel_init(m, slots)) return NULL;
+        if (slots > m->slots) slots = m->slots;
+    }
     int timed = opts->word != NULL, nchunks = 0, capacity = 0, emitted = 0, next = 0, active = 0;
     double begin = now_ms();
     cohere_stats st = {.audio_sec = (double)n / RATE};
     output out = {
         .text = calloc(1, 1), .capacity = 1, .opts = opts, .space = lang != 50 && lang != 98};
     chunk *chunks = NULL;
-    decoder_slot *slot = calloc(slots, sizeof *slot);
-    int *rows = malloc(5 * ROWS_MAX * sizeof(int)), ok = 0;
-    if (!out.text || !slot || !rows) goto done;
+    decoder_slot *slot = NULL;
+    beam_state *beam = NULL;
+    int *rows = NULL, ok = 0, audible = 0;
+    if (!out.text) goto done;
     for (size_t at = 0; at < n;) {
         size_t left = n - at;
         int count = left > (size_t)limit ? quiet_cut(pcm + at, limit, window) : (int)left;
@@ -468,17 +531,25 @@ static char *run_parallel(cohere_ctx *m, const float *pcm, size_t n, const coher
         }
         /* Silent or tiny chunks are complete without decoding, as in run(). */
         chunks[nchunks++] = (chunk){.start = at, .count = count, .done = !sound || count < 320};
+        if (!chunks[nchunks - 1].done) audible++;
         at += count;
     }
     st.segments = nchunks;
+    if (slots > audible) slots = audible ? audible : 1;
+    slot = calloc(slots, sizeof *slot);
+    if (search)
+        beam = malloc(slots * sizeof *beam);
+    else
+        rows = malloc(5 * ROWS_MAX * sizeof(int));
+    if (!slot || (!beam && !rows)) goto done;
     for (int s = 0; s < slots; s++) {
         slot[s].chunk = -1;
-        if (timed && (!(slot[s].scores = malloc((size_t)MAX_STEPS * CTC_PAD * sizeof(float))) ||
-                      !(slot[s].boundaries = malloc((size_t)MAX_FRAMES * 32 * sizeof(float)))))
+        if (timed && slots > 1 &&
+            (!(slot[s].scores = malloc((size_t)MAX_STEPS * CTC_PAD * sizeof(float))) ||
+             !(slot[s].boundaries = malloc((size_t)MAX_FRAMES * 32 * sizeof(float)))))
             goto done;
     }
     const int prompt[PROMPT] = {13764, 7, 4, 5, opts->clean ? 222 : 221, lang};
-    int ids[MAX_SLOTS], owner[MAX_SLOTS];
     for (;;) {
         if (!flush(opts, lang, &out, chunks, nchunks, &emitted)) goto done;
         for (int s = 0; s < slots && next < nchunks; s++) {
@@ -489,12 +560,14 @@ static char *run_parallel(cohere_ctx *m, const float *pcm, size_t n, const coher
             double start = now_ms();
             int t = encode(m, pcm + c->start, c->count, timed);
             if (!t) goto done;
-            for (int i = 0; i < m->ndec; i++) {
-                size_t offset = (size_t)s * MAX_STEPS * DEC, count = (size_t)t * DEC;
-                dev_copy(m->dev, m->slot_audio_key[i], offset, m->dec[i].audio_key, count);
-                dev_copy(m->dev, m->slot_audio_value[i], offset, m->dec[i].audio_value, count);
+            if (!beam) {
+                for (int i = 0; i < m->ndec; i++) {
+                    size_t offset = (size_t)s * MAX_STEPS * DEC, count = (size_t)t * DEC;
+                    dev_copy(m->dev, m->slot_audio_key[i], offset, m->dec[i].audio_key, count);
+                    dev_copy(m->dev, m->slot_audio_value[i], offset, m->dec[i].audio_value, count);
+                }
             }
-            if (timed) {
+            if (slot[s].scores) {
                 memcpy(slot[s].scores, m->times->scores, (size_t)t * CTC_PAD * sizeof(float));
                 memcpy(slot[s].boundaries, m->times->boundaries,
                        (size_t)(c->count / 160) * 32 * sizeof(float));
@@ -503,44 +576,26 @@ static char *run_parallel(cohere_ctx *m, const float *pcm, size_t n, const coher
             slot[s].chunk = next++;
             slot[s].pos = slot[s].nids = 0;
             slot[s].frames = t;
+            if (beam) {
+                decode_step(m, t, prompt, 0, PROMPT);
+                beam[s].step = 0;
+                beam[s].path[0] = (beam_input){.slot = s, .pos = PROMPT - 1, .frames = t};
+                if (!dev_beam.prompt(m, slots, &beam[s].path[0], &beam[s].first)) goto done;
+            }
             active++;
         }
         if (!active) break;
-        /* A new chunk enters with its prompt rows, a running one with its
-         * last token. Each needs the logits of its final row. */
-        int *rslot = rows, *rpos = rows + ROWS_MAX, *rtok = rows + 2 * ROWS_MAX,
-            *rframes = rows + 3 * ROWS_MAX, *rsel = rows + 4 * ROWS_MAX;
-        int nrows = 0, selected = 0;
-        for (int s = 0; s < slots; s++) {
-            if (slot[s].chunk < 0) continue;
-            int first = slot[s].pos, count = first ? 1 : PROMPT;
-            for (int j = 0; j < count; j++, nrows++) {
-                rslot[nrows] = s;
-                rpos[nrows] = first + j;
-                rtok[nrows] = first ? slot[s].last : prompt[j];
-                rframes[nrows] = slot[s].frames;
-            }
-            rsel[selected] = nrows - 1;
-            owner[selected++] = s;
-        }
-        if (!rows_upload(m->dev, rows) || !parallel_step(m, nrows, selected, ids)) goto done;
-        for (int k = 0; k < selected; k++) {
-            decoder_slot *s = slot + owner[k];
-            int id = ids[k], pos = s->pos ? s->pos : PROMPT - 1;
-            if (id < 0 || id >= VOCAB) goto done;
-            if (id == 3) {
+        if (beam) {
+            if (!beam_batch(m, slot, slots, beam)) goto done;
+        } else if (!greedy_batch(m, slot, slots, prompt, rows))
+            goto done;
+        for (int k = 0; k < slots; k++) {
+            decoder_slot *s = slot + k;
+            if (s->chunk >= 0 && s->last == EOS) {
                 if (!finish(m, opts, lang, chunks + s->chunk, s, &st)) goto done;
                 s->chunk = -1;
                 active--;
-                continue;
             }
-            s->ids[s->nids++] = id;
-            if (pos == LIMIT - 2) {
-                fprintf(stderr, "Decoder reached the 512-token limit. Try a shorter segment.\n");
-                goto done;
-            }
-            s->last = id;
-            s->pos = pos + 1;
         }
     }
     ok = flush(opts, lang, &out, chunks, nchunks, &emitted) && emitted == nchunks;
@@ -552,6 +607,7 @@ done:
     }
     free(chunks);
     free(slot);
+    free(beam);
     free(rows);
     if (!ok) {
         free(out.text);
@@ -569,15 +625,19 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
     int lang = cohere_language_id(opts->language);
     double seg = opts->segment_sec ? opts->segment_sec : 35;
     double win = opts->search_sec ? opts->search_sec : 5;
-    if (!m || (opts->word && !m->times) || (!reader && (!pcm || !n)) || lang < 0 ||
-        !(seg >= 1 && seg <= 35) || !(win >= 0 && win <= 35))
+    if (!m || beam_error(opts, reader != NULL) || (opts->word && !m->times) ||
+        (!reader && (!pcm || !n)) || lang < 0 || !(seg >= 1 && seg <= 35) ||
+        !(win >= 0 && win <= 35))
         return NULL;
     int limit = (int)(seg * RATE), window = (int)(fmin(win, seg / 2) * RATE);
+    int beam = opts->beam_size == BEAM_SIZE;
+    int slots = 1;
     if (!reader && opts->parallel != 1 && n > (size_t)limit) {
-        int fit = dev_parallel(m->dev, slot_bytes(m));
-        int slots = fit && opts->parallel > 0 ? opts->parallel : fit;
-        if (slots > 1) return run_parallel(m, pcm, n, opts, stats, lang, limit, window, slots);
+        int fit = dev_parallel(m, beam ? BEAM_SIZE : 1);
+        slots = fit && opts->parallel > 0 ? opts->parallel : fit;
+        if (!slots && beam) return NULL;
     }
+    if (beam || slots > 1) return run_parallel(m, pcm, n, opts, stats, lang, limit, window, slots);
     cohere_stats st = {.audio_sec = (double)n / RATE};
     output out = {
         .text = calloc(1, 1), .capacity = 1, .opts = opts, .space = lang != 50 && lang != 98};
@@ -622,7 +682,7 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
             for (int pos = PROMPT - 1; pos < LIMIT - 1; pos++) {
                 id = decode(m, t, prompt, id, pos);
                 if (id < 0 || id >= VOCAB) goto fail;
-                if (id == 3) break;
+                if (id == EOS) break;
                 if (!piece(&out, m, id)) goto fail;
                 int end = (int)(out.len - start);
                 /* Individual fallback bytes have no standalone word in the
@@ -630,7 +690,7 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
                 pieces[npieces++] = (id >= 255 && id <= 510) ? -1 - end : end;
                 st.tokens++;
             }
-            if (id != 3) {
+            if (id != EOS) {
                 fprintf(stderr, "Decoder reached the 512-token limit. Try a shorter segment.\n");
                 goto fail;
             }
