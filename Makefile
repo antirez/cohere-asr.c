@@ -17,7 +17,7 @@ ifneq (,$(filter gfx11%,$(GPU_ARCH)))
 HIP_FLAGS += -DCOHERE_GFX11
 endif
 
-CORE = build/cohere_asr.o build/timing.o build/checkpoint.o build/audio.o
+CORE = build/cohere_asr.o build/beam.o build/timing.o build/checkpoint.o build/audio.o
 CLI = build/main.o $(CORE)
 HEADERS = internal.h backend.h cohere_asr.h ops.h
 .PHONY: all blas cuda rocm metal clean
@@ -34,7 +34,7 @@ build/%.o: %.c $(HEADERS) | build
 build/cpu.o: CPPFLAGS += $(BLAS_CFLAGS) $(OMP_FLAGS)
 cohere_asr: $(CLI) build/cpu.o
 	$(CC) $(LDFLAGS) $^ $(BLAS_LIBS) $(OMP_FLAGS) -lm -o $@
-build/cuda.o: gpu.cu gpu_kernels.h gpu_parallel.h $(HEADERS) | build
+build/cuda.o: gpu.cu gpu_kernels.h gpu_parallel.h gpu_beam.h $(HEADERS) | build
 	$(NVCC) -std=c++17 -O3 -arch=$(CUDA_ARCH) -c $< -o $@
 cohere_asr_cuda: $(CLI) build/cuda.o
 	$(NVCC) $^ -lcublas -o $@
@@ -42,7 +42,7 @@ build/rocm.o: gpu.cu gpu_kernels.h gpu_parallel.h $(HEADERS) | build
 	$(HIPCC) $(HIP_FLAGS) -std=c++17 -O3 --offload-arch=$(GPU_ARCH) -x hip -c $< -o $@
 cohere_asr_rocm: $(CLI) build/rocm.o
 	$(HIPCC) $^ -lrocblas -o $@
-build/shaders.h: ops.h gpu_kernels.h shaders.metal | build
+build/shaders.h: ops.h metal_beam.h gpu_kernels.h shaders.metal | build
 	cat $^ | xxd -i > $@
 build/metal.o: metal.m build/shaders.h $(HEADERS) | build
 	$(CC) -O3 -Wall -Wextra -fobjc-arc -c $< -o $@
@@ -59,17 +59,30 @@ libcohere_asr_%.a: $(CORE) build/%.o
 
 MODEL_DIR ?= cohere-transcribe-2.0-nano
 PYTHON ?= python3
-.PHONY: test test-blas test-cuda test-rocm test-metal
+.PHONY: test test-blas test-cuda test-rocm test-metal test-beam
 test: test-blas
-test-blas: cohere_asr build/api-blas
-test-cuda: cohere_asr_cuda build/api-cuda
-test-rocm: cohere_asr_rocm build/api-rocm
-test-metal: cohere_asr_metal build/api-metal
+test-blas: cohere_asr build/api-blas test-beam
+test-cuda: cohere_asr_cuda build/api-cuda test-beam
+test-rocm: cohere_asr_rocm build/api-rocm test-beam
+test-metal: cohere_asr_metal build/api-metal test-beam test-metal-beam
 test-cuda test-rocm: SMOKE_FLAGS = --check-graphs
+test-cuda test-metal: SMOKE_FLAGS += --check-beam
 test-blas test-cuda test-rocm test-metal:
 	./build/api-$(patsubst test-%,%,$@) "$(MODEL_DIR)" "$(MODEL_DIR)/tests/audio/it_it-1694__row_000233.wav"
 	$(PYTHON) tests/smoke.py ./$< "$(MODEL_DIR)" $(SMOKE_FLAGS)
 	$(PYTHON) tests/regression.py ./$< "$(MODEL_DIR)" --timestamps
+
+.PHONY: test-metal-beam
+test-metal-beam: build/test-metal-beam
+	./build/test-metal-beam
+build/test-metal-beam: tests/metal_beam.m build/metal.o $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -fobjc-arc -I. $< build/metal.o \
+	    -framework Foundation -framework Metal -o $@
+
+test-beam: build/test-beam
+	./build/test-beam
+build/test-beam: tests/beam.c build/beam.o $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -I. $< build/beam.o -lm -o $@
 
 build/api.o: tests/api.c cohere_asr.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -I. -c $< -o $@

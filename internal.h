@@ -12,6 +12,7 @@ enum {
     KV = 512,
     LIMIT = 512,
     PROMPT = 6,
+    EOS = 3,
     MAX_SLOTS = 64,
     MAX_FRAMES = 3500,
     MAX_STEPS = (MAX_FRAMES + 7) / 8,
@@ -75,6 +76,15 @@ int mostly_cjk(const char *text);
 int align_words(cohere_ctx *m, const cohere_options *opts, const char *text, const int *pieces,
                 int npieces, int lang, int frames, double offset);
 int load_checkpoint(cohere_ctx *ctx, const char *dir);
+const char *beam_error(const cohere_options *opts, int stream);
+typedef struct {
+    int step;
+    beam_input path[LIMIT];
+    double score[BEAM_SIZE];
+    beam_choices first;
+} beam_state;
+/* Return 0 to continue, -1 on failure, or the winning length including EOS. */
+int beam_advance(beam_state *s, const beam_choices *row, int *ids);
 void log_mel(float *features, const float *samples, int count);
 double now_ms(void);
 typedef struct {

@@ -13,6 +13,8 @@ using namespace metal;
     , uint i [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]],               \
         uint block [[threadgroup_position_in_grid]]
 #define INDEX
+constant bool beam [[function_constant(0)]];
+#define BEAM_ARGS , device const BeamRow *rows [[buffer(5), function_constant(beam)]]
 #define PARAMS constant Params &s [[buffer(4)]]
 #define ARG(T, x, id) device T *x [[buffer(id)]]
 #define RSQRT rsqrt
@@ -27,6 +29,7 @@ using namespace metal;
 #define INDEX                                                                                      \
     const int lane = threadIdx.x, block = blockIdx.x;                                              \
     [[maybe_unused]] const int i = block * 256 + lane
+#define BEAM_ARGS
 #define PARAMS Params s
 #define ARG(T, x, id) T *x
 #define RSQRT rsqrtf
@@ -139,7 +142,7 @@ KERNEL void pointwise(FLOAT_ARGS) {
 /* One subgroup normalizes one head. Self-attention applies RoPE in the
  * same pass and the decoder's four key heads write straight into the cache.
  * Cross-attention passes q=0 and needs only the normalization. */
-KERNEL void head_norm(FLOAT_ARGS) {
+KERNEL void head_norm(FLOAT_ARGS BEAM_ARGS) {
     INDEX;
     int row = i / 32, x = lane % 32, dim = s.p, heads = s.q, pos = s.r;
     if (row >= s.n) return;
@@ -163,6 +166,14 @@ KERNEL void head_norm(FLOAT_ARGS) {
         return;
     }
     int halfdim = dim / 2, dest = (heads == 4 ? pos * heads : 0) + row;
+#ifdef __METAL_VERSION__
+    if (beam) {
+        device const BeamRow &item = rows[row / heads];
+        /* The shared RoPE loop adds the query row to the base position. */
+        pos = item.pos - row / heads;
+        if (heads == 4) dest = item.offset[item.pos] / dim + row % heads;
+    }
+#endif
     for (int h = x; h < halfdim; h += 32) {
         float theta = (row / heads + pos) * pow(10000.f, -float(h) / halfdim);
         float co = cos(theta), si = sin(theta);
@@ -192,7 +203,7 @@ KERNEL void rms_norm(FLOAT_ARGS) {
     for (int j = lane; j < s.p; j += 256) y[base + j] = a[base + j] * scale * b[j];
 }
 
-KERNEL void attend(FLOAT_ARGS) {
+KERNEL void attend(FLOAT_ARGS BEAM_ARGS) {
     INDEX;
     LOCAL float scores[512];
     LOCAL float scratch[8], partial[8 * 160];
@@ -203,6 +214,17 @@ KERNEL void attend(FLOAT_ARGS) {
     if (kvheads == 4 && s.n > 1) keys -= s.n - 1 - int(block / 8); /* causal prompt */
     int head = block % 8, kv = (head * kvheads / 8) * dim;
     int stride = kvheads * dim;
+#ifdef __METAL_VERSION__
+    device const int *offset = nullptr;
+    if (beam) {
+        device const BeamRow &item = rows[block / 8];
+        keys = kvheads == 4 ? item.pos + 1 : item.frames;
+        if (kvheads == 4)
+            offset = item.offset;
+        else
+            kv += item.audio;
+    }
+#endif
     int warp = lane / 32, x = lane % 32;
     /* Each subgroup handles every eighth key. Keep the query resident
      * across keys. The encoder has 96 or 160 channels per head, decoder 128. */
@@ -212,6 +234,9 @@ KERNEL void attend(FLOAT_ARGS) {
     float mx = -3.4028234e38f;
     for (int j = warp; j < keys; j += 8) {
         int k = j * stride + kv + x;
+#ifdef __METAL_VERSION__
+        if (offset) k = offset[j] + kv + x;
+#endif
         float dot = q0 * b[k] + q1 * b[k + 32] + q2 * b[k + 64];
         if (dim >= 128) dot += q3 * b[k + 96];
         if (dim == 160) dot += q4 * b[k + 128];
@@ -240,6 +265,9 @@ KERNEL void attend(FLOAT_ARGS) {
     float v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0;
     for (int j = warp; j < keys; j += 8) {
         int k = j * stride + kv + x;
+#ifdef __METAL_VERSION__
+        if (offset) k = offset[j] + kv + x;
+#endif
         float z = scores[j];
         v0 += z * c[k];
         v1 += z * c[k + 32];

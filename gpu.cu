@@ -1,7 +1,6 @@
 /* Native CUDA and HIP backends. All work is ordered on a private stream.
  * Copy back token IDs and (when requested) alignment scores. */
-#include "backend.h"
-#include "cohere_asr.h"
+#include "internal.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -46,6 +45,13 @@ struct device {
     DecodeStep host_step;
     int *rows, *ids; /* parallel decoding, gpu_parallel.h */
     bool gemm_attention;
+#if !defined(__HIPCC__)
+    struct BeamState *beam;
+    float *beam_cache;
+    int beam_slots;
+    cudaGraphExec_t beam_graph[MAX_SLOTS];
+    bool beam_eager;
+#endif
 };
 
 static bool check(device *d, int err, const char *op, int line) {
@@ -150,10 +156,25 @@ int dev_sync(device *d) {
     CHECK(GPU(StreamSynchronize)(d->stream));
     return !d->failed;
 }
+#if !defined(__HIPCC__)
+/* A captured step references the current chunk-cache layout. */
+static void beam_release(device *d) {
+    for (auto &graph : d->beam_graph) {
+        if (graph) CHECK(cudaGraphExecDestroy(graph));
+        graph = nullptr;
+    }
+    if (d->beam_cache) CHECK(cudaFree(d->beam_cache));
+    d->beam_cache = nullptr;
+    d->beam_slots = 0;
+}
+#endif
 void dev_close(device *d) {
     if (!d) return;
     if (d->stream) CHECK(GPU(StreamSynchronize)(d->stream));
     if (d->graph) CHECK(GPU(GraphExecDestroy)(d->graph));
+#if !defined(__HIPCC__)
+    beam_release(d);
+#endif
     dev_weights_done(d);
     while (d->used) CHECK(GPU(Free)(d->blocks[--d->used].ptr));
     if (d->blas) CHECK(DESTROY(d->blas));
@@ -295,22 +316,28 @@ int dev_replay(device *d, int token, int pos, int frames) {
         d->capturing = true;
     return 0;
 }
-int dev_commit(device *d) {
-    if (!d->capturing) return 1;
-    d->capturing = false;
+static bool end_capture(device *d, GPU(GraphExec_t) *exec) {
     GPU(Graph_t) graph = nullptr;
     auto err = GPU(StreamEndCapture)(d->stream, &graph);
     if (err == GPU(Success) && graph) {
 #if defined(__HIPCC__) || CUDART_VERSION < 12000
-        err = GPU(GraphInstantiate)(&d->graph, graph, nullptr, nullptr, 0);
+        err = GPU(GraphInstantiate)(exec, graph, nullptr, nullptr, 0);
 #else
-        err = cudaGraphInstantiate(&d->graph, graph, 0);
+        err = cudaGraphInstantiate(exec, graph, 0);
 #endif
     }
     if (graph) CHECK(GPU(GraphDestroy)(graph));
-    if (err != GPU(Success) || !d->graph) {
-        d->graph = nullptr;
+    if (err != GPU(Success) || !*exec) {
+        *exec = nullptr;
         (void)GPU(GetLastError)();
+        return false;
+    }
+    return true;
+}
+int dev_commit(device *d) {
+    if (!d->capturing) return 1;
+    d->capturing = false;
+    if (!end_capture(d, &d->graph)) {
         d->eager = true;
         return 0;
     }
@@ -349,3 +376,8 @@ void launch(device *d, enum operation op, buf y, buf a, buf b, buf c, int n, int
 }
 
 #include "gpu_parallel.h"
+#if defined(__HIPCC__)
+const beam_ops dev_beam = {};
+#else
+#include "gpu_beam.h"
+#endif

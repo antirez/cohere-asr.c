@@ -13,10 +13,11 @@ static void usage(FILE *f) {
                "  --list-languages        print language choices\n"
                "  --transcript-mode MODE  verbatim (default) or clean\n"
                "  --clean                 shorthand for --transcript-mode clean\n"
+               "  --beam-size N           1 (greedy, default) or 5 (CUDA or Metal, offline)\n"
                "  -S SECONDS              maximum chunk length, 1..35 (default 35)\n"
                "  -W SECONDS              quiet-cut window, (0,35] (default 5)\n"
-               "  -P CHUNKS               chunks of a file decoded together, 1..64 (CUDA, default\n"
-               "                          up to 16 by free memory; 1 decodes them in order)\n"
+               "  -P CHUNKS               chunks decoded together, 1..64 (1 for sequential)\n"
+               "                          default up to 16 on CUDA or 8 with Metal beam search\n"
                "  -t THREADS              CPU worker count (default 8)\n"
                "  --silent                print only the completed transcript\n"
                "  --timestamps            JSON with word start and end times in seconds\n"
@@ -162,7 +163,11 @@ int main(int argc, char **argv) {
             opts.language = argv[++i];
         else if (!strcmp(a, "--transcript-mode"))
             opts.clean = mode(argv[++i]);
-        else if (!strcmp(a, "-S")) {
+        else if (!strcmp(a, "--beam-size")) {
+            double n = numeric(argv[++i]);
+            if (n != 1 && n != BEAM_SIZE) goto bad;
+            opts.beam_size = (int)n;
+        } else if (!strcmp(a, "-S")) {
             opts.segment_sec = numeric(argv[++i]);
             if (!(opts.segment_sec >= 1 && opts.segment_sec <= 35)) goto bad;
         } else if (!strcmp(a, "-W")) {
@@ -182,6 +187,11 @@ int main(int argc, char **argv) {
     if (!dir || (files > 0) + raw + batch != 1 || opts.clean < 0 ||
         cohere_language_id(opts.language) < 0)
         goto bad;
+    const char *error = beam_error(&opts, stream);
+    if (error) {
+        fprintf(stderr, "%s\n", error);
+        return 1;
+    }
     if (stream) {
         /* File and batch inputs use the offline API. Parallel decoding
          * buffers whole chunks, so disable it for incremental output. */

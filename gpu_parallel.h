@@ -58,16 +58,22 @@ __global__ void row_cache(float *y, const float *a, int n, int width, int stride
     y[(size_t)rows.slot[r] * stride + rows.pos[r] * width + i % width] = a[i];
 }
 /* attend() on the row's slot. Self-attention (four key heads) sees
- * positions 0..pos, which is also the causal mask of a prompt. */
+ * positions 0..pos, which is also the causal mask of a prompt. A beam
+ * follows its parent's slot at each earlier position. */
+template <bool Beam = false>
 __global__ void row_attend(float *y, const float *a, const float *b, const float *c, int dim,
-                           int kvheads, int stride, Rows rows) {
+                           int kvheads, int stride, Rows rows, const int *owners = nullptr) {
     INDEX;
     LOCAL float scores[512];
     LOCAL float scratch[8], partial[8 * 160];
     int row = block / 8;
     int keys = kvheads == 4 ? rows.pos[row] + 1 : rows.frames[row];
-    b += (size_t)rows.slot[row] * stride;
-    c += (size_t)rows.slot[row] * stride;
+    if (Beam) {
+        owners += rows.slot[row] * LIMIT;
+    } else {
+        b += (size_t)rows.slot[row] * stride;
+        c += (size_t)rows.slot[row] * stride;
+    }
     int head = block % 8, kv = (head * kvheads / 8) * dim;
     int width = kvheads * dim;
     int warp = lane / 32, x = lane % 32;
@@ -76,7 +82,7 @@ __global__ void row_attend(float *y, const float *a, const float *b, const float
     float q3 = dim >= 128 ? a[base + 96] : 0, q4 = dim == 160 ? a[base + 128] : 0;
     float mx = -3.4028234e38f;
     for (int j = warp; j < keys; j += 8) {
-        int k = j * width + kv + x;
+        int k = j * width + kv + x + (Beam ? owners[j] : 0);
         float dot = q0 * b[k] + q1 * b[k + 32] + q2 * b[k + 64];
         if (dim >= 128) dot += q3 * b[k + 96];
         if (dim == 160) dot += q4 * b[k + 128];
@@ -102,7 +108,7 @@ __global__ void row_attend(float *y, const float *a, const float *b, const float
     SYNC;
     float v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0;
     for (int j = warp; j < keys; j += 8) {
-        int k = j * width + kv + x;
+        int k = j * width + kv + x + (Beam ? owners[j] : 0);
         float z = scores[j];
         v0 += z * c[k];
         v1 += z * c[k + 32];
@@ -180,20 +186,33 @@ __global__ void row_softmax(float *s, int t) {
     for (int j = lane; j < t; j += 256) row[j] *= inv;
 }
 
-/* Up to 16 slots, using at most half of the free device memory. */
-int dev_parallel(device *d, size_t slot_bytes) {
+/* Each hypothesis has its own self-attention keys and values. All
+ * hypotheses in the same chunk share the audio keys and values. */
+static int slot_size(int width, bool audio) {
+    return 2 * (width * LIMIT * KV + (audio ? MAX_STEPS * DEC : 0));
+}
+/* Budget half the free memory. A retained beam cache can be reused
+ * even if its own allocation has reduced the amount now free. */
+int dev_parallel(const cohere_ctx *m, int width) {
+    device *d = m->dev;
     size_t free_bytes = 0, total = 0;
     if (d->failed || !CHECK(cudaMemGetInfo(&free_bytes, &total))) return 0;
-    size_t n = free_bytes / 2 / slot_bytes;
+    size_t floats = (size_t)m->ndec * slot_size(width, true);
+    if (width == 1) floats += VOCAB;
+    size_t n = free_bytes / 2 / (floats * sizeof(float));
+    if (width == BEAM_SIZE && n < (size_t)d->beam_slots) n = d->beam_slots;
     return n > 16 ? 16 : n < 1 ? 1 : (int)n;
 }
-int rows_upload(device *d, const int *rows) {
-    if (d->failed) return 0;
+static bool rows_init(device *d) {
+    if (d->failed) return false;
     if (!d->rows) {
         d->rows = (int *)allocate(d, 5 * ROWS_MAX * sizeof(int));
         d->ids = (int *)allocate(d, ROWS_MAX * sizeof(int));
-        if (!d->rows || !d->ids) return 0;
     }
+    return d->rows && d->ids;
+}
+int rows_upload(device *d, const int *rows) {
+    if (!rows_init(d)) return 0;
     return CHECK(cudaMemcpyAsync(d->rows, rows, 5 * ROWS_MAX * sizeof(int), cudaMemcpyHostToDevice,
                                  d->stream));
 }
@@ -252,9 +271,9 @@ int attention_gemm(device *d, buf y, buf q, buf k, buf v, buf scores, int t, int
 }
 #else
 /* Not yet ported to HIP: sequential decoding and attend(). */
-int dev_parallel(device *d, size_t slot_bytes) {
-    (void)d;
-    (void)slot_bytes;
+int dev_parallel(const cohere_ctx *m, int width) {
+    (void)m;
+    (void)width;
     return 0;
 }
 int rows_upload(device *d, const int *rows) {

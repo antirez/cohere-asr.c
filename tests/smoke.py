@@ -19,7 +19,9 @@ def main():
     parser.add_argument("--check-graphs", action="store_true",
                         help="compare CUDA/HIP decoder replay with eager execution")
     parser.add_argument("--check-parallel", action="store_true",
-                        help="exercise CUDA with up to 64 simultaneous chunks")
+                        help="exercise up to 64 chunks on CUDA or with Metal beam search")
+    parser.add_argument("--check-beam", action="store_true",
+                        help="exercise offline beam search and chunk resets")
     args = parser.parse_args()
     base = args.model / "tests"
     samples = json.loads((base / "samples.json").read_text())["samples"]
@@ -41,10 +43,13 @@ def main():
 
     assert "Italian (it)" in run("--list-languages")
     for option in (["--language", "xx"], ["-S", "0"], ["-S", "36"], ["-W", "nan"], ["-t", "1.5"],
-                   ["--transcript-mode", "unrecognized"]):
+                   ["--transcript-mode", "unrecognized"], ["--beam-size", "0"],
+                   ["--beam-size", "2"], ["--beam-size", "1.5"],
+                   ["--beam-size", "5", "--stream"], ["--beam-size", "5", "-P", "65"]):
         run("-i", clip, *option, fail=True)
 
-    assert run("--silent", "--stdin", "--language", "Italian", data=pcm) == expected
+    assert run("--silent", "--stdin", "--language", "Italian", "--beam-size", "1",
+               data=pcm) == expected
     assert run("--stdin", "--language", "it", data=clip.read_bytes()) == expected
     assert run("--stdin", "--stream", "-S", "15", "--silent",
                "--language", "it", data=clip.read_bytes()) == expected
@@ -69,7 +74,7 @@ def main():
     other = next(s for s in samples if s["language"] == "it" and s != sample)
     with wave.open(str(base / other["audio"])) as f:
         lead = f.readframes(f.getnframes())
-    if args.check_graphs:
+    if args.check_graphs or args.check_beam:
         # Capture on a short input, then reuse the graph at both extremes
         # of the encoder window. Reversing the order checks for stale keys.
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,14 +87,17 @@ def main():
                 files.append(path)
             requests = "".join(f"it\tverbatim\t{p}\n" for p in files + files[::-1])
 
-            def decode(graphs):
-                lines = run("-S", "35", "--batch", "--silent", "--json",
+            def decode(graphs, width):
+                lines = run("-S", "35", "--batch", "--silent", "--json", "--beam-size", str(width),
                             data=requests.encode(), env=dict(os.environ, COHERE_GRAPHS=graphs))
                 return [(r["text"], r["tokens"], r["segments"])
                         for r in map(json.loads, lines.splitlines())]
 
-            graph = decode("1")
-            assert len(graph) == 2*len(files) and graph == graph[::-1] == decode("0")
+            for width in ((1, 5) if args.check_beam else (1,)):
+                graph = decode("1", width)
+                assert len(graph) == 2*len(files) and graph == graph[::-1]
+                if args.check_graphs:
+                    assert graph == decode("0", width)
 
     long_clip = json.loads(run("--stdin", "--timestamps", "--silent", "--language", "it",
                                data=lead + bytes(7*32000) + pcm))
@@ -108,6 +116,50 @@ def main():
     assert repeated["segments"] == 4
     assert repeated["text"] == " ".join([expected]*4)
 
+    if args.check_beam:
+        # Both checkpoints choose a different transcript with beam search on
+        # this clip. Check that long inputs don't fall back to parallel greedy.
+        with wave.open(str(base / "audio/ar_eg-1795__row_000336.wav")) as f:
+            arabic = f.readframes(f.getnframes())
+        options = ["--stdin", "--timestamps", "--silent", "--language", "ar"]
+        greedy = json.loads(run(*options, data=arabic))
+        beam = options + ["--beam-size", "5"]
+        one = json.loads(run(*beam, data=arabic))
+        two = json.loads(run(*beam, "-S", str(len(arabic)/32000), "-W", "0.1", data=arabic*2))
+        assert one["words"] and one["text"] != greedy["text"]
+        assert two["text"] == " ".join([one["text"]]*2)
+        assert two["segments"] == 2 and two["tokens"] == 2*one["tokens"]
+        assert two["words"][:len(one["words"])] == one["words"]
+        assert len(two["words"]) == 2*len(one["words"])
+        assert two["words"][len(one["words"])][1] >= one["audio_s"] - .001
+
+        # Grow the cache, return to one chunk with different audio and
+        # language, then reuse both slots without reloading the model.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pair.wav"
+            with wave.open(str(path), "wb") as w:
+                w.setparams((1, 2, 16000, 0, "NONE", ""))
+                w.writeframes(arabic*2)
+            requests = f"it\tverbatim\t{clip}\nar\tverbatim\t{path}\n" * 2
+            lines = run("--batch", "--timestamps", "--silent", "--beam-size", "5",
+                        "-P", "2", "-S", str(len(arabic)/32000), "-W", "0.1",
+                        data=requests.encode())
+            first, pair, again, reused = map(json.loads, lines.splitlines())
+            assert first["segments"] == 1 and "bambini" in first["text"] and first["words"]
+            for key in ("text", "tokens", "segments", "words"):
+                assert first[key] == again[key]
+                assert pair[key] == reused[key] == two[key]
+
+        # Unequal lengths, a silent chunk, slot reuse and an incomplete tail.
+        # Compare tokens, output order and exact word times after compaction.
+        audio = arabic[:8*32000] + bytes(4*32000) + arabic[8*32000:]
+        def parallel(slots, graphs):
+            r = json.loads(run(*beam, "-P", str(slots), "-S", "4", "-W", "0.1",
+                               data=audio, env=dict(os.environ, COHERE_GRAPHS=graphs)))
+            assert r["segments"] == 8 and r["words"]
+            return r["text"], r["tokens"], r["words"]
+        assert parallel(1, "1") == parallel(2, "1") == parallel(4, "0")
+
     if args.check_parallel:
         # 55 simultaneous prompts exceed the old Nano encoder-sized buffers.
         # An extra chunk forces a slot to be reused, even at the 64-slot limit.
@@ -121,6 +173,14 @@ def main():
             assert batch["segments"] == 65 and batch["tokens"] == 65*one["tokens"]
             assert batch["text"] == " ".join([one["text"]]*65)
 
+        if args.check_beam:
+            # Exercise the highest cache slot, followed by a refill.
+            options = ["--stdin", "--json", "--silent", "--language", "it", "--beam-size", "5"]
+            one_beam = json.loads(run(*options, data=part))
+            batch = json.loads(run(*options, "-P", "64", "-S", "4", "-W", "0.1", data=part*65))
+            assert batch["segments"] == 65 and batch["tokens"] == 65*one_beam["tokens"]
+            assert batch["text"] == " ".join([one_beam["text"]]*65)
+
         # Preserve write boundaries so the check does not depend on timing
         # or on how many tokens the OS coalesces in a pipe before we read.
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,11 +191,14 @@ def main():
             stream = cmd + ["--language", "it", "-S", "4", "-W", "0.1", "--stream"]
             for extra in (["-i", path], ["-i", path, "-P", "2"], ["--batch", "-P", "2"]):
                 request = f"it\tverbatim\t{path}\n".encode() if "--batch" in extra else None
-                rx, tx = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                # macOS lacks Unix SOCK_SEQPACKET. Datagrams preserve each
+                # write too, but need an explicit end marker after the child exits.
+                rx, tx = socket.socketpair(type=socket.SOCK_DGRAM)
                 with rx, tx:
+                    rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 128 * 1024)
                     subprocess.run(stream + extra, input=request, stdout=tx, stderr=subprocess.PIPE,
                                    timeout=90, check=True)
-                    tx.close()
+                    tx.send(b"")
                     first = rx.recv(4096)
                     rest = b"".join(iter(lambda: rx.recv(4096), b""))
                 assert 0 < len(first) < len(one["text"].encode())
