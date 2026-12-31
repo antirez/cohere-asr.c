@@ -56,6 +56,13 @@ static MetalState *state(device *d) {
 static id<MTLBuffer> buffer(buf b) {
     return (__bridge id<MTLBuffer>)b;
 }
+/* MTLBuffer.contents returns an interior pointer. The context owns each
+ * buffer for the duration of its use. Give ARC a precise lifetime here so
+ * it doesn't autorelease the buffer and keep old caches alive in C clients
+ * that have no surrounding autorelease pool. */
+static void *contents(NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> b) {
+    return b.contents;
+}
 const char *cohere_backend(void) {
     return "Metal";
 }
@@ -155,14 +162,14 @@ static buf allocate(device *d, size_t bytes) {
 }
 buf dev_alloc(device *d, size_t count, const float *init) {
     buf b = allocate(d, count * 4);
-    if (b && init) memcpy(buffer(b).contents, init, count * 4);
+    if (b && init) memcpy(contents(buffer(b)), init, count * 4);
     return b;
 }
 buf dev_weight(device *d, size_t count, const uint16_t *src, int per_token) {
     (void)per_token;
     buf b = allocate(d, count * 2);
     if (!b) return NULL;
-    _Float16 *dst = buffer(b).contents;
+    _Float16 *dst = contents(buffer(b));
     /* The checkpoint is mapped. Convert separate pages in parallel
      * and wait for all readers before the loader releases the mapping. */
     const size_t chunk = 131072;
@@ -180,10 +187,10 @@ buf dev_weight(device *d, size_t count, const uint16_t *src, int per_token) {
     return b;
 }
 void dev_write(device *d, buf y, const float *x, size_t count) {
-    if (dev_sync(d)) memcpy(buffer(y).contents, x, count * 4);
+    if (dev_sync(d)) memcpy(contents(buffer(y)), x, count * 4);
 }
 void dev_read(device *d, float *y, buf x, size_t count) {
-    if (dev_sync(d)) memcpy(y, buffer(x).contents, count * 4);
+    if (dev_sync(d)) memcpy(y, contents(buffer(x)), count * 4);
 }
 
 static void dispatch(device *d, enum pipeline op, buf y, buf a, buf b, buf c, Params params, int nx,
@@ -323,7 +330,7 @@ static int beam_select(device *d, buf logits, int n, beam_choices *out) {
     MetalState *s = state(d);
     dispatch(d, TOP, (__bridge buf)s->results, logits, NULL, NULL, (Params){.n = VOCAB}, n, 1);
     if (!dev_sync(d)) return 0;
-    const BeamResult *r = s->results.contents;
+    const BeamResult *r = contents(s->results);
     for (int i = 0; i < n; i++) {
         if (!(r[i].sum >= 1 && r[i].sum <= VOCAB)) return 0;
         for (int j = 0; j < BEAM_SIZE; j++)
@@ -343,13 +350,14 @@ static int beam_prompt(cohere_ctx *m, int slots, const beam_input *in, beam_choi
         dec_layer *l = m->dec + i;
         int base = in->slot * BEAM_KV;
         size_t bytes = PROMPT * KV * sizeof(float);
-        memcpy((float *)s->keys[i].contents + base, buffer(l->key).contents, bytes);
-        memcpy((float *)s->values[i].contents + base, buffer(l->value).contents, bytes);
+        memcpy((float *)contents(s->keys[i]) + base, contents(buffer(l->key)), bytes);
+        memcpy((float *)contents(s->values[i]) + base, contents(buffer(l->value)), bytes);
         if (s->parallel) {
             base = in->slot * BEAM_AUDIO;
             bytes = in->frames * DEC * sizeof(float);
-            memcpy((float *)s->audioKeys[i].contents + base, buffer(l->audio_key).contents, bytes);
-            memcpy((float *)s->audioValues[i].contents + base, buffer(l->audio_value).contents,
+            memcpy((float *)contents(s->audioKeys[i]) + base, contents(buffer(l->audio_key)),
+                   bytes);
+            memcpy((float *)contents(s->audioValues[i]) + base, contents(buffer(l->audio_value)),
                    bytes);
         }
     }
@@ -362,8 +370,8 @@ static void beam_rows(MetalState *s, const beam_input *in, int active) {
     id<MTLBuffer> tmp = s->previous;
     s->previous = s->rows;
     s->rows = tmp;
-    BeamRow *row = s->rows.contents;
-    const BeamRow *old = s->previous.contents;
+    BeamRow *row = contents(s->rows);
+    const BeamRow *old = contents(s->previous);
     for (int i = 0; i < active; i++, in++) {
         int base = in->slot * BEAM_KV, pos = in->pos;
         int first = s->first[in->slot];
@@ -457,5 +465,5 @@ int attention_gemm(device *d, buf y, buf q, buf k, buf v, buf scores, int t, int
 int top_token(device *d, buf logits) {
     MetalState *s = state(d);
     dispatch(d, SELECT, (__bridge void *)s->token, logits, NULL, NULL, (Params){0}, 1, 1);
-    return dev_sync(d) ? *(int *)s->token.contents : -1;
+    return dev_sync(d) ? *(int *)contents(s->token) : -1;
 }

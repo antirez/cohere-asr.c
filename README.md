@@ -266,8 +266,9 @@ from 20 ms to 35 seconds in varying order. `make test-beam` checks ranking
 and backtracking without a GPU or a checkpoint. `make test-cuda` and
 `make test-metal` check switching decoders on one context and multi-chunk
 beam alignment. CUDA also checks beam replay. `make test-metal-beam`
-tests Metal selection and normalization without a checkpoint. Combining
-`--check-parallel` and `--check-beam` exercises all 64 slots and refills one.
+checks selection, normalization and cache release without a checkpoint.
+Combining `--check-parallel` and `--check-beam` exercises all 64 slots
+and refills one.
 The regression test compares greedy output in both transcript modes for
 28 public clips against the pinned model outputs.
 Use `--max-cer 0` for strict character equality or `--out results.jsonl` to

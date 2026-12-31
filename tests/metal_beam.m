@@ -1,5 +1,5 @@
-/* Exercise the Metal selector directly, without a model. A context with no
- * decoder layers lets us supply the last prompt row's logits ourselves. */
+/* Exercise the Metal selector directly, without a model. Supply the last
+ * prompt row's logits and one layer of cache storage ourselves. */
 #include "internal.h"
 #include <assert.h>
 #include <math.h>
@@ -10,6 +10,15 @@ int main(void) {
     float logits[VOCAB] = {0};
     m.logits = dev_alloc(m.dev, VOCAB, logits);
     assert(m.logits);
+
+    /* The prompt keys only participate in a CPU copy. No GPU work can
+     * keep this buffer alive after dev_close, even without a pool drain. */
+    m.ndec = 1;
+    m.dec[0].key = m.dec[0].value = dev_alloc(m.dev, PROMPT * KV, NULL);
+    assert(m.dec[0].key);
+    __weak id prompt = (__bridge id)m.dec[0].key;
+    assert(prompt);
+
     beam_input in = {.pos = PROMPT - 1};
     beam_choices out;
     assert(dev_beam.prompt(&m, 1, &in, &out));
@@ -28,5 +37,6 @@ int main(void) {
     double sum = 1 + 4 * exp(-1.) + (VOCAB - 5) * exp(-8.);
     assert(fabs(out.sum - sum) < 1e-5 * sum);
     dev_close(m.dev);
-    puts("Metal beam: top five, ties and full vocabulary normalization passed");
+    assert(!prompt);
+    puts("Metal beam: top five, ties, normalization and cache release passed");
 }

@@ -75,8 +75,9 @@ test-blas test-cuda test-rocm test-metal:
 .PHONY: test-metal-beam
 test-metal-beam: build/test-metal-beam
 	./build/test-metal-beam
-build/test-metal-beam: tests/metal_beam.c build/metal.o $(HEADERS) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -I. $< build/metal.o -framework Foundation -framework Metal -o $@
+build/test-metal-beam: tests/metal_beam.m build/metal.o $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -fobjc-arc -I. $< build/metal.o \
+	    -framework Foundation -framework Metal -o $@
 
 test-beam: build/test-beam
 	./build/test-beam
